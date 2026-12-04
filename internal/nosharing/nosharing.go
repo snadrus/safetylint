@@ -125,6 +125,9 @@ func run(pass *analysis.Pass) (any, error) {
 		localInitOnly:       map[*types.Func]bool{},
 		localConcurrentSafe: map[*types.TypeName]bool{},
 	}
+	// Author-asserted //safetylint:concurrentsafe types: collected and
+	// exported before any analysis so same-package go sites see the Fact.
+	a.collectAnnotatedSafe()
 	if packageInModuleCache(pass) {
 		a.exportParamWriteFacts(false)
 		// ConcurrentSafe derivation lets importers drop accesses through
@@ -178,7 +181,8 @@ type analyzer struct {
 	initConcurrent      bool
 	onceOK              map[*ssa.Global]bool
 	localConcurrentSafe map[*types.TypeName]bool
-	generated           map[string]bool // filenames with a Code generated marker
+	annotatedSafe       map[*types.TypeName]bool // //safetylint:concurrentsafe declarations
+	generated           map[string]bool          // filenames with a Code generated marker
 }
 
 func (a *analyzer) run() {
@@ -226,6 +230,7 @@ func (a *analyzer) run() {
 		// caller default already covers full writers.
 		a.exportParamWriteFacts(true)
 	}
+	a.checkSafeInterfaceConversions(reported)
 	a.checkShareFactCalls(reported)
 	a.checkAsyncCallbackShares(reported)
 	a.checkInitOnlyCalls(reported)

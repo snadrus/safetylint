@@ -432,12 +432,20 @@ func collectDataAccessesPass(pass *analysis.Pass, root ssa.Value, funcs map[*ssa
 					add(instr, arg, false)
 					return
 				}
+				// Concurrent-safe values (anchors, Facts, annotated
+				// interfaces) tolerate concurrent use by the callee.
+				if isConcurrentSafeType(pass, arg.Type()) {
+					add(instr, arg, false)
+					return
+				}
 				add(instr, arg, true)
 				return
 			}
 		}
 		if c.IsInvoke() && derived[c.Value] {
-			add(instr, c.Value, true)
+			// Invoking through a concurrent-safe interface (annotated
+			// contract, checked at conversion sites) reads the box only.
+			add(instr, c.Value, !isConcurrentSafeType(pass, c.Value.Type()))
 		}
 	}
 

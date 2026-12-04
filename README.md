@@ -84,7 +84,16 @@ doubt, it **rejects**):
      ConcurrentSafe and no unexported state escapes. Curated anchors
      cover GOROOT/module-cache types (`os.File`, `http.Client`/`Server`,
      `sql.DB`, `context.Context`, `sync.Map`, `singleflight.Group`,
-     `pgxpool.Pool`, `hashicorp/golang-lru`).
+     `pgxpool.Pool`, `hashicorp/golang-lru`, RPC client stubs).
+     A declaration may also be annotated **`//safetylint:concurrentsafe`**.
+     On a struct it is a trusted author assertion (the author owns the
+     proof). On an interface it declares the documented contract "all
+     implementations are safe for concurrent use" and is **checked**:
+     invokes through the interface count as reads, and every conversion
+     into it (`MakeInterface`, interface-to-interface, type assertion)
+     must supply a provably ConcurrentSafe implementation or a
+     pointer-free value — otherwise the conversion site is reported. The
+     proof obligation moves to where the concrete type is visible.
      Different mutex fields of the same struct are not interchangeable
      for a *single* field (a field may not flip between two mutexes).
      Writes through separately heap-allocated objects reached only via

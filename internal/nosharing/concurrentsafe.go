@@ -43,6 +43,15 @@ var concurrentSafeAnchors = map[string]map[string]bool{
 	"github.com/jackc/pgx/v5/pgxpool": {
 		"Pool": true,
 	},
+	// JSON-RPC client stubs: safe for concurrent use like net/http.Client.
+	"github.com/ethereum/go-ethereum/ethclient": {
+		"Client": true,
+	},
+	"github.com/filecoin-project/lotus/api": {
+		"Chain":    true,
+		"FullNode": true,
+		"Gateway":  true,
+	},
 	"github.com/hashicorp/golang-lru": {
 		"Cache": true,
 	},
@@ -73,10 +82,14 @@ func (a *analyzer) isConcurrentSafeValue(v ssa.Value) bool {
 	}
 	// Anchors and imported Facts only. Same-package derived ConcurrentSafe
 	// does not skip go-site analysis: unexported fields are still writable
-	// by sibling functions in the defining package.
+	// by sibling functions in the defining package. Annotated types do skip:
+	// the author asserts the whole-package discipline.
 	var pass *analysis.Pass
 	if a != nil {
 		pass = a.pass
+		if tn := namedTypeName(v.Type()); tn != nil && a.annotatedSafe[tn] {
+			return true
+		}
 	}
 	return isConcurrentSafeType(pass, v.Type())
 }
@@ -229,7 +242,7 @@ func (a *analyzer) typeIsConcurrentSafe(tn *types.TypeName, methods []*ssa.Funct
 			recv0 = recv
 		}
 		visiting := map[ssa.Value]bool{}
-		for _, acc := range collectDataAccessesDeep(recv, funcs, visiting) {
+		for _, acc := range collectDataAccessesDeepPass(a.pass, recv, funcs, visiting) {
 			if seen[acc.instr] {
 				continue
 			}
@@ -240,7 +253,7 @@ func (a *analyzer) typeIsConcurrentSafe(tn *types.TypeName, methods []*ssa.Funct
 		// Parameter; collect the **T cell so ConcurrentSafe is not derived
 		// from an empty access list.
 		for _, cell := range escapeAliasCells(recv, funcs) {
-			for _, acc := range collectDataAccessesDeep(cell, funcs, visiting) {
+			for _, acc := range collectDataAccessesDeepPass(a.pass, cell, funcs, visiting) {
 				if seen[acc.instr] {
 					continue
 				}

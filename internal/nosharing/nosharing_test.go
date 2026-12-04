@@ -143,5 +143,10 @@ func TestNosharing(t *testing.T) {
 		"bad_chan_move_reuse",
 		"bad_curio_locks",
 		"bad_curio_stride",
+		"safeifacelib",
+		"good_safeiface",
+		"bad_safeiface",
+		"good_safeiface_local",
+		"bad_safeiface_assert",
 	)
 }

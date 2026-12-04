@@ -272,7 +272,7 @@ func objectGuardedRootsAfter(pass *analysis.Pass, roots []sharedRoot, funcs map[
 	var dataRoots []ssa.Value
 	perRoot := map[ssa.Value][]dataAccess{}
 	for _, root := range roots {
-		if isChanType(root.val.Type()) || isWhitelistedSync(root.val) || isSyncMutex(root.val) || isSyncRWMutex(root.val) || isConcurrentSafeValue(root.val) {
+		if isChanType(root.val.Type()) || isWhitelistedSync(root.val) || isSyncMutex(root.val) || isSyncRWMutex(root.val) || isConcurrentSafeValuePass(pass, root.val) {
 			continue
 		}
 		// Package globals are covered by freeze analysis; including them here
