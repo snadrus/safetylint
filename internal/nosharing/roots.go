@@ -282,6 +282,254 @@ func typeContainsObject(hay, needle types.Type, seen map[types.Type]bool) bool {
 	return false
 }
 
+// sharedReference reports that v is a reference the callee can retain:
+// pointer, slice, map, chan, interface, or function value. Pointer-free
+// values and structs passed by value are copies; the callee cannot mutate
+// the caller's cell through them. A package-level *ssa.Function captures
+// nothing.
+func sharedReference(v ssa.Value) bool {
+	if v == nil {
+		return false
+	}
+	if _, ok := v.(*ssa.Function); ok {
+		return false
+	}
+	t := v.Type()
+	if t == nil || !mayContainPointers(t) {
+		return false
+	}
+	switch t.Underlying().(type) {
+	case *types.Pointer, *types.Slice, *types.Map, *types.Chan, *types.Interface, *types.Signature:
+		return true
+	default:
+		return false
+	}
+}
+
+// shareValueAliases returns copies of focus that name the same reference:
+// loads from cells focus was stored into, phi/conversion copies, and closure
+// free vars bound from it. The cell focus is stored into is not itself an
+// alias — writing the pointer into a local does not mutate the object.
+// Sibling arguments of a parameter focus flows to are not aliases.
+func shareValueAliases(focus ssa.Value, funcs map[*ssa.Function]bool) []sharedRoot {
+	if !sharedReference(focus) {
+		return nil
+	}
+	alias := map[ssa.Value]bool{focus: true}
+	if obj := stripToObject(focus); sharedReference(obj) {
+		alias[obj] = true
+	}
+	holders := map[ssa.Value]bool{}
+	for changed := true; changed; {
+		changed = false
+		add := func(v ssa.Value) {
+			if v == nil || alias[v] || !sharedReference(v) || len(alias) >= maxRootAliases {
+				return
+			}
+			alias[v] = true
+			changed = true
+		}
+		for fn := range funcs {
+			if fn == nil {
+				continue
+			}
+			for _, b := range fn.Blocks {
+				for _, instr := range b.Instrs {
+					switch in := instr.(type) {
+					case *ssa.Store:
+						if alias[in.Val] && !holders[in.Addr] {
+							holders[in.Addr] = true
+							changed = true
+						}
+					case *ssa.UnOp:
+						if in.Op == token.MUL && holders[in.X] {
+							add(in)
+						}
+					case *ssa.Phi:
+						for _, e := range in.Edges {
+							if alias[e] {
+								add(in)
+								break
+							}
+						}
+					case *ssa.ChangeType:
+						if alias[in.X] {
+							add(in)
+						}
+					case *ssa.Convert:
+						if alias[in.X] {
+							add(in)
+						}
+					case *ssa.Slice:
+						if alias[in.X] {
+							add(in)
+						}
+					case *ssa.MakeInterface:
+						if alias[in.X] {
+							add(in)
+						}
+					case *ssa.TypeAssert:
+						if alias[in.X] {
+							add(in)
+						}
+					case *ssa.MakeClosure:
+						f, _ := in.Fn.(*ssa.Function)
+						if f == nil {
+							continue
+						}
+						for i, bind := range in.Bindings {
+							if i >= len(f.FreeVars) {
+								continue
+							}
+							// The binding may be the local cell the reference
+							// was stored into (escape of a parameter).
+							if reachesAlias(bind, alias) || holders[bind] || holders[stripToObject(bind)] {
+								add(f.FreeVars[i])
+							}
+						}
+					case *ssa.Call:
+						linkShareParam(in.Common(), alias, add)
+					case *ssa.Defer:
+						linkShareParam(in.Common(), alias, add)
+					case *ssa.Go:
+						linkShareParam(in.Common(), alias, add)
+					}
+				}
+			}
+		}
+	}
+	out := make([]sharedRoot, 0, len(alias))
+	for v := range alias {
+		out = append(out, sharedRoot{val: v, reason: "shared reference"})
+	}
+	return out
+}
+
+// reachesAlias reports whether v is an alias or is derived from one by
+// field/index/slice/load/conversion, so a closure that captures &msg[i]
+// still names the shared slice.
+func reachesAlias(v ssa.Value, alias map[ssa.Value]bool) bool {
+	seen := map[ssa.Value]bool{}
+	for v != nil && !seen[v] {
+		if alias[v] || alias[stripToObject(v)] {
+			return true
+		}
+		seen[v] = true
+		switch x := v.(type) {
+		case *ssa.IndexAddr:
+			v = x.X
+		case *ssa.FieldAddr:
+			v = x.X
+		case *ssa.Slice:
+			v = x.X
+		case *ssa.UnOp:
+			v = x.X
+		case *ssa.Field:
+			v = x.X
+		case *ssa.Index:
+			v = x.X
+		case *ssa.ChangeType:
+			v = x.X
+		case *ssa.Convert:
+			v = x.X
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// linkShareParam adds the callee parameter that receives an alias. Other
+// arguments of that parameter are not aliases: they are different objects
+// the same function happens to be called with.
+func linkShareParam(c *ssa.CallCommon, alias map[ssa.Value]bool, add func(ssa.Value)) {
+	if c == nil {
+		return
+	}
+	cal := c.StaticCallee()
+	if cal == nil || len(cal.Blocks) == 0 {
+		return
+	}
+	for i, arg := range c.Args {
+		if i < len(cal.Params) && alias[arg] {
+			add(cal.Params[i])
+		}
+	}
+}
+
+// calleeReach returns every function reachable from the share call's static
+// callee, including goroutines it starts.
+func calleeReach(callInstr ssa.Instruction) map[*ssa.Function]bool {
+	var c *ssa.CallCommon
+	switch in := callInstr.(type) {
+	case *ssa.Call:
+		c = in.Common()
+	case *ssa.Defer:
+		c = in.Common()
+	default:
+		return nil
+	}
+	if c == nil || c.StaticCallee() == nil {
+		return nil
+	}
+	cal := c.StaticCallee()
+	return reachableFuncs(cal, cal.Pkg)
+}
+
+// writesAny reports whether any access writes.
+func writesAny(accesses []dataAccess) bool {
+	for _, acc := range accesses {
+		if acc.write {
+			return true
+		}
+	}
+	return false
+}
+
+// syncReachableFromCall returns functions the share call invokes
+// synchronously (Call and Defer, not Go). Writes there happen-before the
+// call returns and do not race the callee's retained reference.
+func syncReachableFromCall(callInstr ssa.Instruction) map[*ssa.Function]bool {
+	var c *ssa.CallCommon
+	switch in := callInstr.(type) {
+	case *ssa.Call:
+		c = in.Common()
+	case *ssa.Defer:
+		c = in.Common()
+	default:
+		return nil
+	}
+	if c == nil {
+		return nil
+	}
+	out := map[*ssa.Function]bool{}
+	var walk func(*ssa.Function)
+	walk = func(fn *ssa.Function) {
+		if fn == nil || out[fn] {
+			return
+		}
+		out[fn] = true
+		for _, b := range fn.Blocks {
+			for _, instr := range b.Instrs {
+				var cc *ssa.CallCommon
+				switch in := instr.(type) {
+				case *ssa.Call:
+					cc = in.Common()
+				case *ssa.Defer:
+					cc = in.Common()
+				default:
+					continue
+				}
+				if cc != nil {
+					walk(cc.StaticCallee())
+				}
+			}
+		}
+	}
+	walk(c.StaticCallee())
+	return out
+}
+
 // argsPassedAs returns concrete arguments passed to Parameter cell at call sites.
 func argsPassedAs(cell ssa.Value, funcs map[*ssa.Function]bool) []ssa.Value {
 	p, ok := cell.(*ssa.Parameter)

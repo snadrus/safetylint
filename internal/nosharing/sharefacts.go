@@ -610,8 +610,17 @@ func (a *analyzer) localShareFact(obj *types.Func, into *MayShareParams) bool {
 }
 
 func (a *analyzer) checkShareEvent(callFn *ssa.Function, callInstr ssa.Instruction, arg ssa.Value, sp SharedParam, allFuncs map[*ssa.Function]bool, reported map[string]bool) {
-	roots := []sharedRoot{{val: arg, reason: "shared via cross-package (or Fact) call"}}
-	roots = expandRootAliases(roots, allFuncs)
+	// Aliases of this reference only. expandRootAliases unions every argument
+	// ever passed to the same parameter, so a write to a sibling object (or a
+	// store of the pointer into a local spill) was counted as a write of arg.
+	roots := shareValueAliases(arg, allFuncs)
+
+	// The callee's own body runs during the call; its synchronous writes
+	// happen-before the call returns. Goroutines it starts stay visible so a
+	// lock proof has to cover them, but a write that exists only inside the
+	// callee is that callee's own go-site question, not a caller write.
+	syncFn := syncReachableFromCall(callInstr)
+	calleeFn := calleeReach(callInstr)
 
 	var accesses []dataAccess
 	seen := map[ssa.Instruction]bool{}
@@ -624,6 +633,9 @@ func (a *analyzer) checkShareEvent(callFn *ssa.Function, callInstr ssa.Instructi
 			if seen[acc.instr] {
 				continue
 			}
+			if acc.instr != nil && syncFn[acc.instr.Parent()] {
+				continue
+			}
 			if !accessAfterShare(acc.instr, callFn, callInstr) {
 				continue
 			}
@@ -632,6 +644,17 @@ func (a *analyzer) checkShareEvent(callFn *ssa.Function, callInstr ssa.Instructi
 		}
 	}
 	accesses = dropConcurrentSafeFieldAccesses(a.pass, accesses)
+	var outside []dataAccess
+	for _, acc := range accesses {
+		parent := (*ssa.Function)(nil)
+		if acc.instr != nil {
+			parent = acc.instr.Parent()
+		}
+		if parent != nil && calleeFn[parent] {
+			continue
+		}
+		outside = append(outside, acc)
+	}
 	if len(accesses) == 0 {
 		return
 	}
@@ -649,19 +672,26 @@ func (a *analyzer) checkShareEvent(callFn *ssa.Function, callInstr ssa.Instructi
 		return
 	}
 
-	// No Fact-tied mutex: allow if the cascade proves a guard (free-standing,
-	// RWMutex, atomics-only, or partitioned writers) over post-share accesses.
+	// A write that lives only in the callee is reported at the callee's go
+	// site. This diagnostic is the caller's later write.
+	if !writesAny(outside) {
+		return
+	}
+
+	// A lock has to cover the caller's post-share writes and the accesses in
+	// goroutines the callee started. Index partitions do not: the callee may
+	// touch the same element.
 	for _, r := range roots {
 		if isChanType(r.val.Type()) || isWhitelistedSync(r.val) || isSyncMutex(r.val) || a.isConcurrentSafeValue(r.val) {
 			continue
 		}
-		if accessesGuarded(r.val, accesses, allFuncs) {
+		if accessesMutexGuarded(r.val, accesses, allFuncs) {
 			return
 		}
 	}
 
-	// Refuse any write after the share event.
-	for _, acc := range accesses {
+	// Refuse any caller write after the share event.
+	for _, acc := range outside {
 		if isWriteAccess(acc) {
 			a.reportAt(reported, pos, "shared memory from Fact-bearing call written after share (callee may retain it concurrently)")
 			return

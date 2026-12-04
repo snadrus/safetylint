@@ -230,6 +230,36 @@ func accessesGuarded(root ssa.Value, accesses []dataAccess, funcs map[*ssa.Funct
 	return false
 }
 
+// accessesMutexGuarded is the share-event cascade. Partition, lease, and
+// single-owner proofs do not account for a callee that retained the
+// reference and may touch it from another goroutine; only a lock or an
+// atomic covers both sides.
+func accessesMutexGuarded(root ssa.Value, accesses []dataAccess, funcs map[*ssa.Function]bool) bool {
+	accesses = filterFrozenReads(root, accesses, funcs)
+	if len(accesses) == 0 {
+		return true
+	}
+	if hasTiedMutex(findStructuralGuards(root), accesses) {
+		return true
+	}
+	if freeStandingMutexGuards(accesses, funcs, false) {
+		return true
+	}
+	if rwMutexGuards(root, accesses, funcs) {
+		return true
+	}
+	if atomicsOnlyAccesses(accesses) {
+		return true
+	}
+	if consistentMutexGuards(accesses, funcs) {
+		return true
+	}
+	if fieldMutexGuards(root, accesses, funcs) {
+		return true
+	}
+	return false
+}
+
 // accessesGuardedType is the ConcurrentSafe-derivation cascade: mutex,
 // atomics, frozen fields, and nested ConcurrentSafe only. Site-local
 // proofs (lease / stride / role) are not type-level properties.

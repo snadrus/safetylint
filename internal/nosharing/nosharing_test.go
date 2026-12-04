@@ -150,5 +150,10 @@ func TestNosharing(t *testing.T) {
 		"bad_safeiface_assert",
 		"good_lock_invoke",
 		"bad_lock_invoke",
+		"good_share_sibling",
+		"bad_share_sibling",
+		"good_share_forward",
+		"bad_share_forward",
+		"good_share_byvalue",
 	)
 }
