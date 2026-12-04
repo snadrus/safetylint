@@ -1,9 +1,11 @@
 package nosharing
 
 import (
+	"fmt"
 	"go/constant"
 	"go/token"
 	"go/types"
+	"os"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/ssa"
@@ -15,6 +17,13 @@ import (
 // safe wherever the value is shared. Stores and map updates that rebind the
 // cell itself are kept — replacing t.db still races with concurrent readers.
 func dropConcurrentSafeFieldAccesses(pass *analysis.Pass, accesses []dataAccess) []dataAccess {
+	return dropConcurrentSafeFieldAccessesAt(pass, accesses, nil, nil)
+}
+
+// dropConcurrentSafeFieldAccessesAt additionally tolerates rebind stores that
+// provably happen before the spawn (constructor field initialization): they
+// cannot race with the goroutine's loads.
+func dropConcurrentSafeFieldAccessesAt(pass *analysis.Pass, accesses []dataAccess, spawner *ssa.Function, g *ssa.Go) []dataAccess {
 	if pass == nil {
 		return accesses
 	}
@@ -25,6 +34,9 @@ func dropConcurrentSafeFieldAccesses(pass *analysis.Pass, accesses []dataAccess)
 		switch acc.instr.(type) {
 		case *ssa.Store, *ssa.MapUpdate:
 			if acc.addr != nil && safeCellType(pass, acc.addr.Type()) {
+				if spawner != nil && g != nil && spawnerNonConcurrent(acc, spawner, g) {
+					continue // pre-spawn construction / post-join teardown
+				}
 				return accesses
 			}
 		}
@@ -264,6 +276,9 @@ func mutexGuardsGoRootsAfter(pass *analysis.Pass, roots []sharedRoot, funcs map[
 
 func objectGuardedRootsAfter(pass *analysis.Pass, roots []sharedRoot, funcs map[*ssa.Function]bool, spawner *ssa.Function, g *ssa.Go) bool {
 	if len(roots) >= maxRootAliases {
+		if os.Getenv("SAFETYLINT_DEBUG") == "2" {
+			fmt.Fprintf(os.Stderr, "objectGuardedRootsAfter FAIL: alias cap (%d roots)\n", len(roots))
+		}
 		return false
 	}
 	var accesses []dataAccess
@@ -283,7 +298,7 @@ func objectGuardedRootsAfter(pass *analysis.Pass, roots []sharedRoot, funcs map[
 		dataRoots = append(dataRoots, root.val)
 		rootVisiting := map[ssa.Value]bool{}
 		rAcc := filterFrozenReads(root.val, collectDataAccessesDeepPass(pass, root.val, funcs, rootVisiting), funcs)
-		rAcc = dropConcurrentSafeFieldAccesses(pass, rAcc)
+		rAcc = dropConcurrentSafeFieldAccessesAt(pass, rAcc, spawner, g)
 		perRoot[root.val] = rAcc
 		for _, acc := range rAcc {
 			if seenAcc[acc.instr] {
@@ -423,6 +438,13 @@ func objectGuardedRootsAfter(pass *analysis.Pass, roots []sharedRoot, funcs map[
 		}
 		if fieldSingleOwnerOK(r, accesses, funcs) {
 			continue
+		}
+		if os.Getenv("SAFETYLINT_DEBUG") == "2" && pass != nil {
+			fmt.Fprintf(os.Stderr, "objectGuardedRootsAfter FAIL root=%s (%T %s)\n", r.Name(), r, r.Type())
+			for _, acc := range rAcc {
+				fn := acc.instr.Parent()
+				fmt.Fprintf(os.Stderr, "  acc %s write=%v fn=%s instr=%v\n", pass.Fset.Position(acc.instr.Pos()), acc.write, fn.Name(), acc.instr)
+			}
 		}
 		return false
 	}

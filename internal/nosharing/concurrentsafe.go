@@ -1,8 +1,10 @@
 package nosharing
 
 import (
+	"fmt"
 	"go/token"
 	"go/types"
+	"os"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/ssa"
@@ -42,6 +44,13 @@ var concurrentSafeAnchors = map[string]map[string]bool{
 	},
 	"github.com/jackc/pgx/v5/pgxpool": {
 		"Pool": true,
+	},
+	// Connection-pool DB handle over pgxpool, documented for concurrent use
+	// (same contract as database/sql.DB). Derivation is blocked only by its
+	// exported Once-guarded debug fields.
+	"github.com/curiostorage/harmonyquery": {
+		"DB": true,
+		"Tx": true,
 	},
 	// JSON-RPC client stubs: safe for concurrent use like net/http.Client.
 	"github.com/ethereum/go-ethereum/ethclient": {
@@ -156,6 +165,9 @@ func (a *analyzer) exportConcurrentSafeFacts() {
 	for tn := range a.localConcurrentSafe {
 		if tn != nil && tn.Exported() {
 			a.pass.ExportObjectFact(tn, &ConcurrentSafe{})
+			if os.Getenv("SAFETYLINT_DEBUG") != "" {
+				fmt.Fprintf(os.Stderr, "nosharing: %s: concurrentsafe %s\n", a.pass.Pkg.Path(), tn.Name())
+			}
 		}
 	}
 }
@@ -253,8 +265,15 @@ func (a *analyzer) typeIsConcurrentSafe(tn *types.TypeName, methods []*ssa.Funct
 		// Parameter; collect the **T cell so ConcurrentSafe is not derived
 		// from an empty access list.
 		for _, cell := range escapeAliasCells(recv, funcs) {
+			single := singleStoreOfRecv(cell, recv, funcs)
 			for _, acc := range collectDataAccessesDeepPass(a.pass, cell, funcs, visiting) {
 				if seen[acc.instr] {
+					continue
+				}
+				// The receiver spill (*t0 = recv at entry) and raw reloads
+				// of the single-store cell move the pointer, not object
+				// data; accesses through the reloaded pointer still count.
+				if single && spillCellBookkeeping(cell, recv, acc) {
 					continue
 				}
 				seen[acc.instr] = true
@@ -272,6 +291,7 @@ func (a *analyzer) typeIsConcurrentSafe(tn *types.TypeName, methods []*ssa.Funct
 	if recv0 == nil {
 		return false
 	}
+	debugDerive := os.Getenv("SAFETYLINT_DEBUG") == "3"
 	// Chan-typed cells (and other inherently safe fields) carry their own
 	// synchronization: a once-under-lock initialized done channel read by
 	// select outside the lock must not fail the tied-mutex proof.
@@ -285,7 +305,48 @@ func (a *analyzer) typeIsConcurrentSafe(tn *types.TypeName, methods []*ssa.Funct
 	if len(rest) == 0 {
 		return true
 	}
-	return accessesGuardedType(recv0, rest, funcs)
+	ok := accessesGuardedType(recv0, rest, funcs)
+	if !ok && debugDerive {
+		fmt.Fprintf(os.Stderr, "deriveConcurrentSafe FAIL %s.%s\n", tn.Pkg().Path(), tn.Name())
+		for _, acc := range rest {
+			fn := acc.instr.Parent()
+			fmt.Fprintf(os.Stderr, "  acc %s write=%v fn=%s instr=%v\n", a.pass.Fset.Position(acc.instr.Pos()), acc.write, fn.Name(), acc.instr)
+		}
+	}
+	return ok
+}
+
+// singleStoreOfRecv reports that cell has exactly one store across funcs and
+// it stores recv (the SSA receiver heap-escape for closures capturing it).
+func singleStoreOfRecv(cell, recv ssa.Value, funcs map[*ssa.Function]bool) bool {
+	stores := 0
+	val := ssa.Value(nil)
+	for fn := range funcs {
+		if fn == nil {
+			continue
+		}
+		for _, b := range fn.Blocks {
+			for _, instr := range b.Instrs {
+				st, ok := instr.(*ssa.Store)
+				if !ok || st.Addr != cell {
+					continue
+				}
+				stores++
+				val = st.Val
+			}
+		}
+	}
+	return stores == 1 && val == recv
+}
+
+func spillCellBookkeeping(cell, recv ssa.Value, acc dataAccess) bool {
+	switch in := acc.instr.(type) {
+	case *ssa.Store:
+		return in.Addr == cell && in.Val == recv
+	case *ssa.UnOp:
+		return in.Op == token.MUL && in.X == cell
+	}
+	return false
 }
 
 func (a *analyzer) exportedPlainFields(st *types.Struct) bool {

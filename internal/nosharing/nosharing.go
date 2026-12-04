@@ -369,6 +369,11 @@ func (a *analyzer) checkGoCallee(g *ssa.Go, spawner, callee *ssa.Function, globa
 				continue
 			}
 			seen[key] = true
+			if os.Getenv("SAFETYLINT_DEBUG") == "2" {
+				fmt.Fprintf(os.Stderr, "checkGoCallee REPORT at %s root=%s spawner=%s callee=%s writtenInGoro=%v writtenAfter=%v peers=%d\n",
+					a.pass.Fset.Position(g.Pos()), root.describe(), spawner.Name(), callee.Name(), writtenInGoro, writtenAfter,
+					len(sameObjectPeersGo(root.val, roots, spawner, g, allFuncs)))
+			}
 			a.reportAt(reported, g.Pos(), "shared memory %s written without channel transfer and no proven lock/atomic/partition guard (%s)",
 				root.describe(), root.reason)
 		}

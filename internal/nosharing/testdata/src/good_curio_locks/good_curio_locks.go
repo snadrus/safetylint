@@ -43,7 +43,7 @@ func (s *slot) unlock() {
 	s.r[0]--
 }
 
-type Index struct {
+type Index struct { // want Index:"concurrentSafe"
 	lk    sync.Mutex
 	locks map[int]*slot
 }

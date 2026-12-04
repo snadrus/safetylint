@@ -1,9 +1,11 @@
 package nosharing
 
 import (
+	"fmt"
 	"go/ast"
 	"go/token"
 	"go/types"
+	"os"
 	"strings"
 
 	"golang.org/x/tools/go/ssa"
@@ -60,6 +62,9 @@ func (a *analyzer) collectAnnotatedSafe() {
 	if factsEnabled() {
 		for tn := range a.annotatedSafe {
 			a.pass.ExportObjectFact(tn, &ConcurrentSafe{})
+			if os.Getenv("SAFETYLINT_DEBUG") != "" {
+				fmt.Fprintf(os.Stderr, "nosharing: %s: annotated concurrentsafe %s\n", a.pass.Pkg.Path(), tn.Name())
+			}
 		}
 	}
 }
