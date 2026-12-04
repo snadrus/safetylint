@@ -203,6 +203,13 @@ func sameObjectPeersGo(focus ssa.Value, roots []sharedRoot, spawner *ssa.Functio
 		if _, ok := r.val.(*ssa.Global); ok {
 			return
 		}
+		// A distinct heap allocation whose type cannot contain the focus
+		// object is a different object: both flowing into one callee
+		// parameter (e.g. a watcher-registration func) does not make them
+		// alias, so its accesses do not belong in this proof.
+		if allocPeerDisjoint(focus, r.val) {
+			return
+		}
 		seen[r.val] = true
 		out = append(out, r)
 	}
@@ -224,6 +231,55 @@ func sameObjectPeersGo(focus ssa.Value, roots []sharedRoot, spawner *ssa.Functio
 		}
 	}
 	return out
+}
+
+// allocPeerDisjoint reports that peer is a distinct heap allocation whose
+// allocated type cannot contain (or be) the type of the object focus points
+// to. Two different Alloc instructions always create disjoint objects, so
+// accesses to such a peer can never touch focus's object.
+func allocPeerDisjoint(focus, peer ssa.Value) bool {
+	al, ok := peer.(*ssa.Alloc)
+	if !ok || al == focus || al == stripToObject(focus) {
+		return false
+	}
+	fp, ok := focus.Type().Underlying().(*types.Pointer)
+	if !ok {
+		return false
+	}
+	ap, ok := al.Type().Underlying().(*types.Pointer)
+	if !ok {
+		return false
+	}
+	return !typeContainsObject(ap.Elem(), fp.Elem(), map[types.Type]bool{})
+}
+
+// typeContainsObject reports whether an object of type hay may contain (or
+// be) an object of type needle, considering value embedding only: pointer
+// fields reference separate allocations. Interface or type-parameter needles
+// are conservatively assumed contained.
+func typeContainsObject(hay, needle types.Type, seen map[types.Type]bool) bool {
+	if types.Identical(hay, needle) {
+		return true
+	}
+	switch needle.Underlying().(type) {
+	case *types.Interface, *types.TypeParam:
+		return true
+	}
+	if seen[hay] {
+		return false
+	}
+	seen[hay] = true
+	switch h := hay.Underlying().(type) {
+	case *types.Struct:
+		for i := 0; i < h.NumFields(); i++ {
+			if typeContainsObject(h.Field(i).Type(), needle, seen) {
+				return true
+			}
+		}
+	case *types.Array:
+		return typeContainsObject(h.Elem(), needle, seen)
+	}
+	return false
 }
 
 // argsPassedAs returns concrete arguments passed to Parameter cell at call sites.
