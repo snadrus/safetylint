@@ -148,5 +148,7 @@ func TestNosharing(t *testing.T) {
 		"bad_safeiface",
 		"good_safeiface_local",
 		"bad_safeiface_assert",
+		"good_lock_invoke",
+		"bad_lock_invoke",
 	)
 }

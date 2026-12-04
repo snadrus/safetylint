@@ -1,6 +1,7 @@
 package nosharing
 
 import (
+	"fmt"
 	"go/token"
 	"go/types"
 
@@ -339,6 +340,16 @@ func collectDataAccessesPass(pass *analysis.Pass, root ssa.Value, funcs map[*ssa
 		if !c.IsInvoke() {
 			if b, ok := c.Value.(*ssa.Builtin); ok {
 				switch b.Name() {
+				case "close":
+					// Channels synchronize themselves; closing one is not a
+					// data write to the containing object.
+					for _, arg := range c.Args {
+						if derived[arg] {
+							add(instr, arg, false)
+							return
+						}
+					}
+					return
 				case "len", "cap":
 					for _, arg := range c.Args {
 						if derived[arg] {
@@ -396,12 +407,18 @@ func collectDataAccessesPass(pass *analysis.Pass, root ssa.Value, funcs map[*ssa
 				// in collectDataAccessesDeep.
 				return
 			}
-			// Bodyless cross-package callee: a WritesParams Fact from the
-			// defining package classifies the argument precisely (read-only
-			// helper vs mutator) instead of the pessimistic write below.
+			// Bodyless cross-package callee: a ConcurrentSafe argument
+			// tolerates the call wherever it happens (same precedence as
+			// writeViaCall); otherwise a WritesParams Fact from the defining
+			// package classifies the argument precisely (read-only helper vs
+			// mutator) instead of the pessimistic write below.
 			for _, arg := range c.Args {
 				if !derived[arg] || isMutexFieldAddr(arg) {
 					continue
+				}
+				if isConcurrentSafeType(pass, arg.Type()) {
+					add(instr, arg, false)
+					return
 				}
 				if known, w := writesParamsFact(pass, c, arg); known {
 					add(instr, arg, w)
@@ -429,6 +446,13 @@ func collectDataAccessesPass(pass *analysis.Pass, root ssa.Value, funcs map[*ssa
 			if derived[arg] && !isMutexFieldAddr(arg) {
 				// Value copies (Field extract / non-indirect load) are reads.
 				if isValueCopyArg(arg) {
+					add(instr, arg, false)
+					return
+				}
+				// A pointer-free value arg is a copy; the callee cannot
+				// write the caller's cell through it (time.Duration fields
+				// passed to time.Time.Add).
+				if !mayContainPointers(arg.Type()) {
 					add(instr, arg, false)
 					return
 				}
@@ -790,7 +814,7 @@ func applyCallHold(held holdSet, c *ssa.CallCommon, isDefer bool, universe holdS
 	callee := c.StaticCallee()
 	if callee != nil && len(callee.Blocks) > 0 {
 		for g := range held {
-			if calleeMayUnlock(callee, g, map[*ssa.Function]bool{}) {
+			if calleeMayUnlockCall(c, callee, g) {
 				delete(held, g)
 			}
 		}
@@ -831,12 +855,52 @@ func strengthenHold(held holdSet, g guardKey, mode holdMode) {
 // static calls) may unlock the guard g: an Unlock on the same base, an
 // Unlock on the same struct type + field with an unprovable base, a dynamic
 // call, or an escape of g's base to an unknown callee.
-func calleeMayUnlock(fn *ssa.Function, g guardKey, visited map[*ssa.Function]bool) bool {
-	if fn == nil || visited[fn] {
+func calleeMayUnlockCall(c *ssa.CallCommon, callee *ssa.Function, g guardKey) bool {
+	seeds := map[ssa.Value]bool{}
+	for i, arg := range c.Args {
+		if i >= len(callee.Params) {
+			break
+		}
+		if mayContainPointers(arg.Type()) && g.base != nil && stripToOwnObject(arg) == g.base {
+			seeds[callee.Params[i]] = true
+		}
+	}
+	if mc, ok := c.Value.(*ssa.MakeClosure); ok {
+		for i, bind := range mc.Bindings {
+			if i >= len(callee.FreeVars) {
+				break
+			}
+			if mayContainPointers(bind.Type()) && g.base != nil && stripToOwnObject(bind) == g.base {
+				seeds[callee.FreeVars[i]] = true
+			}
+		}
+	}
+	return calleeMayUnlockFrame(callee, g, seeds, map[string]bool{})
+}
+
+// calleeMayUnlockFrame walks one callee frame. seeds are the frame's
+// parameters / free variables that alias the guard's base object; an unknown
+// callee (interface invoke, bodyless import, dynamic func value) can unlock
+// the guard only if handed such an alias — a value loaded through a
+// pointer/interface field is a separate heap object that cannot reach the
+// guard (the analyzer's standing object-separation rule). Unlocks of the
+// same struct-type+field stay pessimistic regardless of base identity.
+func calleeMayUnlockFrame(fn *ssa.Function, g guardKey, seeds map[ssa.Value]bool, visited map[string]bool) bool {
+	if fn == nil {
 		return false
 	}
-	visited[fn] = true
+	key := unlockFrameKey(fn, seeds)
+	if visited[key] {
+		return false
+	}
+	visited[key] = true
 	gStruct := guardStruct(g)
+	aliases := map[ssa.Value]bool{}
+	for s := range seeds {
+		for v := range deriveOwnAddrs(s, map[*ssa.Function]bool{fn: true}) {
+			aliases[v] = true
+		}
+	}
 
 	for _, b := range fn.Blocks {
 		for _, instr := range b.Instrs {
@@ -865,7 +929,7 @@ func calleeMayUnlock(fn *ssa.Function, g guardKey, visited map[*ssa.Function]boo
 				if !ok {
 					return true // unlock through an alias we cannot identify
 				}
-				if ug.base == g.base && ug.field == g.field && guardStruct(ug) == guardStruct(g) {
+				if (ug.base == g.base || aliases[ug.base]) && ug.field == g.field && guardStruct(ug) == guardStruct(g) {
 					return true
 				}
 				if g.field >= 0 && ug.field == g.field && gStruct != nil {
@@ -876,14 +940,41 @@ func calleeMayUnlock(fn *ssa.Function, g guardKey, visited map[*ssa.Function]boo
 				continue
 			}
 			if c.IsInvoke() {
-				return true
+				if aliases[c.Value] {
+					return true
+				}
+				for _, arg := range c.Args {
+					if mayContainPointers(arg.Type()) && aliases[arg] {
+						return true
+					}
+				}
+				continue
 			}
 			cal := c.StaticCallee()
 			if cal == nil {
 				return true
 			}
 			if len(cal.Blocks) > 0 {
-				if calleeMayUnlock(cal, g, visited) {
+				sub := map[ssa.Value]bool{}
+				for i, arg := range c.Args {
+					if i >= len(cal.Params) {
+						break
+					}
+					if mayContainPointers(arg.Type()) && aliases[arg] {
+						sub[cal.Params[i]] = true
+					}
+				}
+				if mc, ok := c.Value.(*ssa.MakeClosure); ok {
+					for i, bind := range mc.Bindings {
+						if i >= len(cal.FreeVars) {
+							break
+						}
+						if mayContainPointers(bind.Type()) && aliases[bind] {
+							sub[cal.FreeVars[i]] = true
+						}
+					}
+				}
+				if calleeMayUnlockFrame(cal, g, sub, visited) {
 					return true
 				}
 				continue
@@ -897,13 +988,37 @@ func calleeMayUnlock(fn *ssa.Function, g guardKey, visited map[*ssa.Function]boo
 				if !mayContainPointers(arg.Type()) {
 					continue
 				}
-				if stripToObject(arg) == g.base {
+				if aliases[arg] || stripToObject(arg) == g.base {
 					return true
 				}
 			}
 		}
 	}
 	return false
+}
+
+// unlockFrameKey identifies a frame by function plus which of its
+// parameters / free variables alias the guard base, so a function revisited
+// with a different alias pattern is re-analyzed.
+func unlockFrameKey(fn *ssa.Function, seeds map[ssa.Value]bool) string {
+	var mask uint64
+	for i, p := range fn.Params {
+		if i >= 32 {
+			break
+		}
+		if seeds[p] {
+			mask |= 1 << uint(i)
+		}
+	}
+	for i, fv := range fn.FreeVars {
+		if i >= 32 {
+			break
+		}
+		if seeds[fv] {
+			mask |= 1 << uint(32+i)
+		}
+	}
+	return fmt.Sprintf("%p:%x", fn, mask)
 }
 
 func recvOfCall(c *ssa.CallCommon) ssa.Value {
@@ -917,9 +1032,12 @@ func recvOfCall(c *ssa.CallCommon) ssa.Value {
 }
 
 func killEscaping(held holdSet, v ssa.Value) {
-	obj := stripToObject(v)
+	// Indirection-aware: a value loaded through a pointer/interface field is
+	// a separate heap object; handing it to an unknown callee does not hand
+	// over the guard's base (invoke st.index.M() keeps st.mu held).
+	obj := stripToOwnObject(v)
 	for g := range held {
-		if g.base == obj || baseCoversAddr(g.base, v) || stripToObject(v) == g.base {
+		if g.base == obj {
 			delete(held, g)
 		}
 		// Also: if arg is the mutex FieldAddr itself.
@@ -1367,6 +1485,44 @@ func isValueCopyArg(v ssa.Value) bool {
 }
 
 // stripToObject walks address computations down to Alloc/Param/FreeVar/Global.
+// stripToOwnObject is stripToObject that stops at loads through
+// pointer/interface/map/slice fields: the loaded value is a separate heap
+// object, not an alias of the container. Interface boxing is stripped so
+// MakeInterface(st) still reaches st.
+func stripToOwnObject(v ssa.Value) ssa.Value {
+	for v != nil {
+		switch x := v.(type) {
+		case *ssa.FieldAddr:
+			v = x.X
+		case *ssa.IndexAddr:
+			v = x.X
+		case *ssa.UnOp:
+			if x.Op != token.MUL {
+				return v
+			}
+			if fieldAddrOfIndirect(x.X) {
+				return x // separate heap object
+			}
+			v = x.X
+		case *ssa.ChangeType:
+			v = x.X
+		case *ssa.Convert:
+			v = x.X
+		case *ssa.Slice:
+			v = x.X
+		case *ssa.MakeInterface:
+			v = x.X
+		case *ssa.ChangeInterface:
+			v = x.X
+		case *ssa.TypeAssert:
+			v = x.X
+		default:
+			return v
+		}
+	}
+	return v
+}
+
 func stripToObject(v ssa.Value) ssa.Value {
 	for v != nil {
 		switch x := v.(type) {
