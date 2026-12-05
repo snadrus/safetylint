@@ -330,6 +330,7 @@ func (a *analyzer) checkGoCallee(g *ssa.Go, spawner, callee *ssa.Function, globa
 	// still see writes inside the started goroutine.
 	reachable := reachableFuncs(callee, callee.Pkg)
 	seen := map[string]bool{}
+	var unproven []sharedRoot
 
 	for _, root := range roots {
 		if isChanType(root.val.Type()) {
@@ -363,6 +364,11 @@ func (a *analyzer) checkGoCallee(g *ssa.Go, spawner, callee *ssa.Function, globa
 		if loopLocalCellOK(root.val, spawner, g) {
 			writtenAfter = false
 		}
+		// A read after <-ch does not run when nothing in the package sends
+		// on ch. The goroutine then does not touch root.
+		if goroutineAccessesAreDead(root.val, reachable, allFuncs) {
+			continue
+		}
 		// WaitGroup fan-out/join: exclusive ownership of result locals after Wait
 		// (also read-only captures while workers run). Only this root's cell —
 		// not same-type sharePeers — may prove the join (same-type peers are
@@ -380,43 +386,42 @@ func (a *analyzer) checkGoCallee(g *ssa.Go, spawner, callee *ssa.Function, globa
 			// Atomics-only first on this root alone (denylist Filter): peer
 			// unions must not demand a mutex for pure atomic.Pointer cells.
 			if atomicsOnlyAccesses(collectDataAccessesDeep(root.val, allFuncs, map[ssa.Value]bool{})) {
-				for _, r := range roots {
-					seen["write:"+typeKey(r.val)] = true
-				}
+				a.markProved(seen, root.val, roots, spawner, g, allFuncs)
 				continue
 			}
 			// Same-object peers only (not same-type): unrelated *T locals must
 			// not poison the lock proof. Pre-go construction stores in the
 			// spawner are before the share and are ignored.
-			// One proven root covers the other names at this go. Distinct
-			// objects are not both roots here: multi-caller parameters are
-			// not aliases (look(a) and look(b)).
+			// A proof covers this object's aliases only. src and dst are
+			// both roots and stay separate.
 			peers := sameObjectPeersGo(root.val, roots, spawner, g, allFuncs)
 			if mutexGuardsGoRootsAfter(a.pass, peers, allFuncs, spawner, g, a.funcsHappensBeforeGo(spawner, g)) {
-				for _, r := range roots {
-					seen["write:"+typeKey(r.val)] = true
-				}
+				a.markProved(seen, root.val, roots, spawner, g, allFuncs)
 				continue
 			}
 			if a.mainLineProofsOK(root.val, peers, spawner, callee, g, reachable, allFuncs) {
-				for _, r := range roots {
-					seen["write:"+typeKey(r.val)] = true
-				}
+				a.markProved(seen, root.val, roots, spawner, g, allFuncs)
 				continue
 			}
-			key := "write:" + typeKey(root.val)
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			if os.Getenv("SAFETYLINT_DEBUG") == "2" {
-				fmt.Fprintf(os.Stderr, "checkGoCallee REPORT at %s root=%s spawner=%s callee=%s writtenInGoro=%v writtenAfter=%v peers=%d\n",
-					a.pass.Fset.Position(g.Pos()), root.describe(), spawner.Name(), callee.Name(), writtenInGoro, writtenAfter,
-					len(sameObjectPeersGo(root.val, roots, spawner, g, allFuncs)))
-			}
-			a.reportAt(reported, g.Pos(), "shared memory %s written without channel transfer and no proven lock/atomic/partition guard (%s)",
-				root.describe(), root.reason)
+			unproven = append(unproven, root)
 		}
+	}
+	// A proof of one name covers the same object checked earlier (the
+	// caller's alloc and the callee parameter). A different object at
+	// this go, even of the same type, stays unproved: src's read does
+	// not make dst's overlapping writers safe.
+	for _, root := range unproven {
+		if seen[objectID(root.val)] {
+			continue
+		}
+		a.markProved(seen, root.val, roots, spawner, g, allFuncs)
+		if os.Getenv("SAFETYLINT_DEBUG") == "2" {
+			fmt.Fprintf(os.Stderr, "checkGoCallee REPORT at %s root=%s spawner=%s callee=%s peers=%d\n",
+				a.pass.Fset.Position(g.Pos()), root.describe(), spawner.Name(), callee.Name(),
+				len(sameObjectPeersGo(root.val, roots, spawner, g, allFuncs)))
+		}
+		a.reportAt(reported, g.Pos(), "shared memory %s written without channel transfer and no proven lock/atomic/partition guard (%s)",
+			root.describe(), root.reason)
 	}
 }
 
@@ -468,6 +473,33 @@ func staticCallee(c *ssa.CallCommon) *ssa.Function {
 
 func typeKey(v ssa.Value) string {
 	return v.Type().String()
+}
+
+// objectID identifies one memory object. Same-object aliases share
+// stripToObject; a second slice at the same go does not.
+func objectID(v ssa.Value) string {
+	if v == nil {
+		return ""
+	}
+	obj := stripToObject(v)
+	if obj == nil {
+		obj = v
+	}
+	return fmt.Sprintf("%p", obj)
+}
+
+// markProved records root and its same-object peers as proved. Other
+// roots at this go are separate objects and must be proved on their own.
+func (a *analyzer) markProved(seen map[string]bool, root ssa.Value, roots []sharedRoot, spawner *ssa.Function, g *ssa.Go, funcs map[*ssa.Function]bool) {
+	if root == nil {
+		return
+	}
+	seen[objectID(root)] = true
+	for _, p := range sameObjectPeersGo(root, roots, spawner, g, funcs) {
+		if p.val != nil {
+			seen[objectID(p.val)] = true
+		}
+	}
 }
 
 func isChanType(t types.Type) bool {

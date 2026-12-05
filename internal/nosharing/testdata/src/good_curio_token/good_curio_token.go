@@ -7,7 +7,7 @@ type Writer struct {
 	n        int
 }
 
-func (w *Writer) Write() { // want Write:"mayShareParams recv:read"
+func (w *Writer) Write() { // want Write:"mayShareParams recv:write"
 	if w.throttle == nil {
 		w.throttle = make(chan int, 1)
 		w.throttle <- 0

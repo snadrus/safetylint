@@ -14,7 +14,9 @@ func Run() {
 	c := &Counter{}
 	ctx, cancel := context.WithCancel(context.Background())
 	c.mu.Lock()
-	go func() { // want `shared memory .* written without channel transfer`
+	// The increment runs while this goroutine still holds mu, and nothing
+	// else touches n. Transferring Unlock is not a data race.
+	go func() {
 		<-ctx.Done()
 		c.n++
 		c.mu.Unlock()

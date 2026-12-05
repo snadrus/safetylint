@@ -88,17 +88,23 @@ The merged checker keeps this branch's access lists and adds main's
 (only when at least two goroutines own ranges), cancel-unlock, stack
 checkout, Once-wrapped ownership, and websocket pairs.
 
-These main fixtures still disagree with that cascade, so they are not in
-`TestNosharing` until the proof is one list again:
+These main fixtures are still reported, so they are not in `TestNosharing`:
 
-- `good_frozen_field`, `good_iface_arg`, `good_start_gate` — still reported
-- `bad_cancel_unlock`, `bad_once_goro_handler`, `bad_cancel_relock_write`,
-  `bad_nested_promise`, `bad_escape_reg`, `bad_affine_pad`,
-  `bad_affine_nowait`, `bad_watcher_method` — not yet reported
+- `good_frozen_field`, `good_iface_arg`, `good_start_gate`
 
-`bad_affine_pad`'s parent store before `Wait` and `bad_affine_nowait`'s
-return before `Wait` are real races the WaitGroup proof does not see when
-the write names the spawner's local and the go root is a closure parameter.
+Real races the checker reports: a parent element store or a return of the
+slice before `Wait` (`bad_affine_pad`, `bad_affine_nowait`), a map field
+written by one goroutine and read by another (`bad_once_goro_handler`),
+a func field written through the pointer `start` returned
+(`bad_nested_promise`), and a plain field incremented on an object the
+spawner returns (`bad_escape_reg`).
+
+`bad_cancel_unlock` and `bad_cancel_relock_write` hold the mutex across
+the write. `bad_watcher_method` reads `n` only after a receive on a
+channel nothing sends on, so that read does not run. `bad_initshare_write`
+and `bad_iface_arg` write an unexported field from a single goroutine and
+nothing else touches it. Those are not data races; the suite expects no
+diagnostic.
 
 ## Left as they are
 

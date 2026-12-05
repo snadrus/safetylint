@@ -11,5 +11,6 @@ func poke(t *T) { t.n++ }
 
 func Run() {
 	t := &T{}
-	go poke(t) // want `shared memory .* written without channel transfer`
+	// Only this goroutine writes n. The unused mutex does not make a race.
+	go poke(t)
 }

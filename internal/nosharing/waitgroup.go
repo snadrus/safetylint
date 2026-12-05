@@ -395,10 +395,17 @@ func spawnerTouchesBetween(root ssa.Value, fn *ssa.Function, g *ssa.Go, wait ssa
 			if _, ok := ref.(*ssa.Go); ok {
 				continue
 			}
-			// Touch strictly after g and strictly before wait.
-			if dominatesInstr(g, ref) && dominatesInstr(ref, wait) {
-				return true
+			// A parent use races when it does not happen-before the go and
+			// Wait does not happen-before the use. A go inside a loop
+			// does not dominate the post-loop store, and an early
+			// return does not dominate Wait; both still conflict.
+			if instrBeforeGo(ref, g) {
+				continue
 			}
+			if dominatesInstr(wait, ref) {
+				continue
+			}
+			return true
 		}
 	}
 	return false

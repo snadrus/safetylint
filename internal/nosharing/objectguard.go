@@ -348,6 +348,9 @@ func objectGuardedRootsAfter(pass *analysis.Pass, roots []sharedRoot, funcs map[
 	if len(accesses) == 0 {
 		return true
 	}
+	// Disjoint worker ranges do not cover a slice the parent publishes
+	// (returns, or otherwise uses) before Wait. That use is the whole buffer.
+	blockPartition := publicationBlocksPartition(dataRoots, spawner, g)
 
 	var muCands []structuralGuard
 	seenMu := map[string]bool{}
@@ -388,7 +391,7 @@ func objectGuardedRootsAfter(pass *analysis.Pass, roots []sharedRoot, funcs map[
 	}
 	// Partition must stay collective so sibling closure FreeVars of one buffer
 	// are checked for disjoint indexes together.
-	if len(dataRoots) > 0 && (constIndexPartitionOK(dataRoots[0], accesses) || partitionExtraOK(dataRoots[0], accesses)) {
+	if !blockPartition && len(dataRoots) > 0 && (constIndexPartitionOK(dataRoots[0], accesses) || partitionExtraOK(dataRoots[0], accesses)) {
 		return true
 	}
 	if consistentMutexGuards(accesses, funcs) {
@@ -397,7 +400,7 @@ func objectGuardedRootsAfter(pass *analysis.Pass, roots []sharedRoot, funcs map[
 	if len(dataRoots) > 0 && fieldMutexGuards(dataRoots[0], accesses, funcs) {
 		return true
 	}
-	if len(dataRoots) > 0 && stridePartitionOK(dataRoots[0], accesses) {
+	if !blockPartition && len(dataRoots) > 0 && stridePartitionOK(dataRoots[0], accesses) {
 		return true
 	}
 	if len(dataRoots) > 0 && leaseExclusiveOKAt(dataRoots[0], accesses, funcs, spawner, g) {
@@ -453,7 +456,7 @@ func objectGuardedRootsAfter(pass *analysis.Pass, roots []sharedRoot, funcs map[
 		if fieldMutexGuards(r, rAcc, funcs) {
 			continue
 		}
-		if stridePartitionOK(r, rAcc) || partitionExtraOK(r, rAcc) {
+		if !blockPartition && (stridePartitionOK(r, rAcc) || partitionExtraOK(r, rAcc)) {
 			continue
 		}
 		if leaseExclusiveOKAt(r, rAcc, funcs, spawner, g) {
@@ -727,6 +730,66 @@ func isAtomicValueType(t types.Type) bool {
 
 func partitionExtraOK(root ssa.Value, accesses []dataAccess) bool {
 	return rangePartitionOK(root, accesses) || affineRangePartitionOK(root, accesses)
+}
+
+// publicationBlocksPartition reports that the spawner publishes a slice
+// or array root at a use that is not before the go and not after Wait.
+// Worker index ranges do not make that use safe: the caller, or the
+// parent store, aliases the whole backing array while workers write it.
+func publicationBlocksPartition(roots []ssa.Value, spawner *ssa.Function, g *ssa.Go) bool {
+	if spawner == nil || g == nil {
+		return false
+	}
+	for _, root := range roots {
+		if root == nil || (!isSliceOrArrayRoot(root) && !isSliceOrArrayRoot(stripToObject(root))) {
+			continue
+		}
+		if unjoinedPublication(root, spawner, g) {
+			return true
+		}
+	}
+	return false
+}
+
+func unjoinedPublication(root ssa.Value, spawner *ssa.Function, g *ssa.Go) bool {
+	derived := map[ssa.Value]bool{}
+	add := func(cell ssa.Value) {
+		if cell == nil {
+			return
+		}
+		for v := range deriveAddrs(cell, map[*ssa.Function]bool{spawner: true}) {
+			derived[v] = true
+		}
+	}
+	add(root)
+	add(stripToObject(root))
+	for _, cell := range closureBindingCells(spawner, root) {
+		add(cell)
+		add(stripToObject(cell))
+	}
+	for _, b := range spawner.Blocks {
+		for _, instr := range b.Instrs {
+			ret, ok := instr.(*ssa.Return)
+			if !ok {
+				continue
+			}
+			hit := false
+			for _, r := range ret.Results {
+				if derived[r] || derived[stripToObject(r)] {
+					hit = true
+					break
+				}
+			}
+			if !hit {
+				continue
+			}
+			if instrBeforeGo(instr, g) || instrAfterJoin(instr, spawner, g) {
+				continue
+			}
+			return true
+		}
+	}
+	return false
 }
 
 // constIndexPartitionOK allows concurrent writers that each Store through a
