@@ -12,7 +12,7 @@ import (
 // and have no non-init callers inside this package (zero local callers is OK —
 // typical var _ = Reg(…) from other packages).
 func (a *analyzer) exportInitOnlyFacts() {
-	if a.pkg == nil || a.pass == nil || !factsEnabled() {
+	if a.pkg == nil || a.pass == nil {
 		return
 	}
 	a.localInitOnly = map[*types.Func]bool{}
@@ -38,7 +38,9 @@ func (a *analyzer) exportInitOnlyFacts() {
 			continue
 		}
 		a.localInitOnly[obj] = true
-		a.pass.ExportObjectFact(obj, &InitOnly{})
+		if factsEnabled() {
+			a.pass.ExportObjectFact(obj, &InitOnly{})
+		}
 	}
 }
 

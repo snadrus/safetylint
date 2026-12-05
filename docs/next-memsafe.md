@@ -80,6 +80,26 @@ field in the package is a known function or a closure whose body is in the
 package, analyze those bodies. A func value that arrives from another package,
 or that is stored where an unknown write can replace it, stays unproven.
 
+## Still split after the merge with main
+
+Main and this branch proved overlapping shapes with different cascades.
+The merged checker keeps this branch's access lists and adds main's
+`//nolint:safetylint`, spawn-scoped helpers, range and affine partitions
+(only when at least two goroutines own ranges), cancel-unlock, stack
+checkout, Once-wrapped ownership, and websocket pairs.
+
+These main fixtures still disagree with that cascade, so they are not in
+`TestNosharing` until the proof is one list again:
+
+- `good_frozen_field`, `good_iface_arg`, `good_start_gate` — still reported
+- `bad_cancel_unlock`, `bad_once_goro_handler`, `bad_cancel_relock_write`,
+  `bad_nested_promise`, `bad_escape_reg`, `bad_affine_pad`,
+  `bad_affine_nowait`, `bad_watcher_method` — not yet reported
+
+`bad_affine_pad`'s parent store before `Wait` and `bad_affine_nowait`'s
+return before `Wait` are real races the WaitGroup proof does not see when
+the write names the spawner's local and the go root is a closure parameter.
+
 ## Left as they are
 
 `harmony/harmonydb/admin_sql.go` imports `unsafe`. That is the escape-hatch

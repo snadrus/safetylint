@@ -16,7 +16,11 @@ channel-token / mutex-pool leases, curated one-reader/one-writer roles,
 or a `ConcurrentSafe` type Fact.
 
 Note: *Exotic* locking simply fails. Just like Escape analysis,
-if you feel like getting complicated, I just haven't implemented your case yet. PRs are welcomed. Keep things in-package when you can. 
+if you feel like getting complicated, I just haven't implemented your case yet. PRs are welcomed. Keep things in-package when you can.
+
+This does validate some very complex software with a variety of caching mechanisms.
+Take its findings seriously: it shows where your code doesn't follow a known-safe pattern, and it knows mutexes, atomics, channels, etc.
+It is particularly touchy about `go funcPassedIn(&thing)` whose origins it cannot trace, which may be safe, but is usually a code smell. 
 
 ## Install / run
 
@@ -36,6 +40,8 @@ binary (comma- or space-separated). Example matching Curio’s `make curio-pdp`
 ```
 
 Exit status is non-zero if any diagnostic is reported (via `multichecker`).
+
+`//nolint:safetylint // reason` on the diagnostic line (or the line immediately above) suppresses that finding. Use `//nolint:nosharing` or `//nolint:nounsafe` to target one analyzer. Bare `//nolint` with no names does not suppress safetylint.
 
 ## What it proves
 

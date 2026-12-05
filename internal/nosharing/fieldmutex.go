@@ -138,19 +138,6 @@ func guardsHeldByAllCallers(fn *ssa.Function, funcs map[*ssa.Function]bool, held
 	return out
 }
 
-func callCommonOf(instr ssa.Instruction) *ssa.CallCommon {
-	switch in := instr.(type) {
-	case *ssa.Call:
-		return in.Common()
-	case *ssa.Defer:
-		return in.Common()
-	case *ssa.Go:
-		return in.Common()
-	default:
-		return nil
-	}
-}
-
 // funcEscapes reports that fn is stored, boxed, or passed as a value, so a
 // caller outside the static call sites may run it.
 func funcEscapes(fn *ssa.Function) bool {

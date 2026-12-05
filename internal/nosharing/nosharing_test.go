@@ -168,5 +168,55 @@ func TestNosharing(t *testing.T) {
 		"bad_share_samefield",
 		"good_go_otheralloc",
 		"bad_go_otheralloc",
+		"good_httpclient",
+		"good_stdlib_read",
+		"bad_buffer_write",
+		"good_nolint",
+		"bad_nolint_nounsafe",
+		"good_initshare_locked",
+		"good_initshare_atomic",
+		"good_initshare_chan",
+		"bad_initshare_write",
+		"bad_frozen_field",
+		"bad_iface_arg",
+		"good_field_mutex",
+		"bad_field_mutex",
+		"good_cancel_unlock",
+		"good_bufpool",
+		"good_range_part",
+		"bad_range_part",
+		"good_ws_proxy",
+		"bad_ws_twowriter",
+		"good_promise",
+		"good_wg_readonly",
+		"good_spawn_own",
+		"bad_spawn_own",
+		"good_affine_range",
+		"good_postdom_go",
+		"good_lock_inherit",
+		"good_stack_pool",
+		"good_once_goro",
+		"good_cancel_relock",
+		"good_nested_promise",
+		"good_chan_event",
+		"bad_chan_event",
+		"good_escape_reg",
+		"good_affine_pad",
+		"good_watcher_method",
+	)
+}
+
+func TestNosharingNoFactsLocalReg(t *testing.T) {
+	t.Setenv("SAFETYLINT_NO_FACTS", "1")
+	testdata := analysistest.TestData()
+	analysistest.Run(t, testdata, nosharing.Analyzer, "good_localreg")
+}
+
+func TestNosharingNoFactsResiduals(t *testing.T) {
+	t.Setenv("SAFETYLINT_NO_FACTS", "1")
+	testdata := analysistest.TestData()
+	analysistest.Run(t, testdata, nosharing.Analyzer,
+		"good_wg_readonly",
+		"good_range_part",
 	)
 }

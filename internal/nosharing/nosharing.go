@@ -25,6 +25,7 @@ import (
 	"os"
 	"strings"
 
+	"safetylint/internal/nolint"
 	"safetylint/internal/toolver"
 
 	"golang.org/x/tools/go/analysis"
@@ -88,12 +89,18 @@ var Analyzer = &analysis.Analyzer{
 	},
 }
 
+// factsOff is set when FactTypes is cleared (SAFETYLINT_NO_FACTS=1). Kept
+// separate from Analyzer to avoid an initialization cycle (Analyzer.Run
+// eventually calls factsEnabled).
+var factsOff bool
+
 func init() {
 	// SAFETYLINT_NO_FACTS=1 skips FactTypes so unitchecker only analyzes the
 	// packages named on the command line (no SSA of the whole module cache).
 	// Cross-package Facts are unavailable in this mode.
 	if os.Getenv("SAFETYLINT_NO_FACTS") == "1" {
 		Analyzer.FactTypes = nil
+		factsOff = true
 	}
 }
 
@@ -219,9 +226,11 @@ func (a *analyzer) run() {
 		a.checkChannelFreeze(fn, reported)
 	}
 
+	// Local InitOnly discovery runs even when Facts are disabled: same-package
+	// registration helpers (var _ = Reg(...)) must still be allowed to write.
+	a.exportInitOnlyFacts()
 	if factsEnabled() {
 		a.exportShareFacts()
-		a.exportInitOnlyFacts()
 		a.exportHotGlobals()
 		a.exportConcurrentSafeFacts()
 		// WritesParams lets importers classify calls to this package's
@@ -240,10 +249,30 @@ func (a *analyzer) run() {
 }
 
 func factsEnabled() bool {
-	return os.Getenv("SAFETYLINT_NO_FACTS") != "1"
+	return !factsOff && os.Getenv("SAFETYLINT_NO_FACTS") != "1"
+}
+
+func (a *analyzer) exportObjectFact(obj types.Object, fact analysis.Fact) {
+	if a == nil || a.pass == nil || obj == nil || fact == nil || !factsEnabled() {
+		return
+	}
+	a.pass.ExportObjectFact(obj, fact)
+}
+
+func (a *analyzer) exportPackageFact(fact analysis.Fact) {
+	if a == nil || a.pass == nil || fact == nil || !factsEnabled() {
+		return
+	}
+	a.pass.ExportPackageFact(fact)
 }
 
 func (a *analyzer) reportAt(reported map[string]bool, pos token.Pos, format string, args ...any) {
+	if a == nil || a.pass == nil {
+		return
+	}
+	if nolint.Suppressed(a.pass, pos, "nosharing") {
+		return
+	}
 	msg := fmt.Sprintf(format, args...)
 	key := fmt.Sprintf("%d:%s", pos, msg)
 	if reported[key] {
@@ -362,7 +391,14 @@ func (a *analyzer) checkGoCallee(g *ssa.Go, spawner, callee *ssa.Function, globa
 			// One proven root covers the other names at this go. Distinct
 			// objects are not both roots here: multi-caller parameters are
 			// not aliases (look(a) and look(b)).
-			if mutexGuardsGoRootsAfter(a.pass, sameObjectPeersGo(root.val, roots, spawner, g, allFuncs), allFuncs, spawner, g) {
+			peers := sameObjectPeersGo(root.val, roots, spawner, g, allFuncs)
+			if mutexGuardsGoRootsAfter(a.pass, peers, allFuncs, spawner, g, a.funcsHappensBeforeGo(spawner, g)) {
+				for _, r := range roots {
+					seen["write:"+typeKey(r.val)] = true
+				}
+				continue
+			}
+			if a.mainLineProofsOK(root.val, peers, spawner, callee, g, reachable, allFuncs) {
 				for _, r := range roots {
 					seen["write:"+typeKey(r.val)] = true
 				}
@@ -397,6 +433,30 @@ func (r sharedRoot) describe() string {
 		return fmt.Sprintf("%s (%s)", n.Name(), r.val.Type())
 	}
 	return r.val.String()
+}
+
+// mainLineProofsOK is the guard cascade landed on main: cancel-unlock,
+// buffer and stack checkout, Once-wrapped single owner, websocket pairs,
+// and spawn-scoped own-field guards.
+func (a *analyzer) mainLineProofsOK(root ssa.Value, peers []sharedRoot, spawner, callee *ssa.Function, g *ssa.Go, reachable, allFuncs map[*ssa.Function]bool) bool {
+	ctor := allocParentOf(root, spawner, g)
+	preShare := a.funcsHappensBeforeGo(spawner, g)
+	// bufferPoolCheckoutOK and objectGuardedOwnRootsAfter are not used here:
+	// they accept bad_lease_after, io.ReadFull races, and ConcurrentSafe
+	// field rebinds. Range and affine partitions run on this branch's
+	// access lists inside the guard cascade instead.
+	switch {
+	case cancelUnlockerOK(root, callee):
+		return true
+	case lockedStackCheckoutOK(root, spawner, g, reachable):
+		return true
+	case singleGoroOwnOK(root, spawner, g, reachable, allFuncs, ctor, preShare):
+		return true
+	case websocketPairOK(peers, spawner, g, reachable):
+		return true
+	default:
+		return false
+	}
 }
 
 func staticCallee(c *ssa.CallCommon) *ssa.Function {

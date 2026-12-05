@@ -352,6 +352,21 @@ func dominatesInstr(a, b ssa.Instruction) bool {
 
 func spawnerTouchesBetween(root ssa.Value, fn *ssa.Function, g *ssa.Go, wait ssa.Instruction) bool {
 	derived := deriveOwnAddrs(root, map[*ssa.Function]bool{fn: true})
+	// The go root is often the closure's free var. The spawner's stores
+	// name the captured local (or its alloc), not that free var.
+	addCells := func(cell ssa.Value) {
+		if cell == nil {
+			return
+		}
+		for v := range deriveOwnAddrs(cell, map[*ssa.Function]bool{fn: true}) {
+			derived[v] = true
+		}
+	}
+	addCells(stripToObject(root))
+	for _, cell := range closureBindingCells(fn, root) {
+		addCells(cell)
+		addCells(stripToObject(cell))
+	}
 	for v := range derived {
 		refs := v.Referrers()
 		if refs == nil {

@@ -206,7 +206,7 @@ func accessesGuarded(root ssa.Value, accesses []dataAccess, funcs map[*ssa.Funct
 	if atomicsOnlyAccesses(accesses) {
 		return true
 	}
-	if constIndexPartitionOK(root, accesses) {
+	if constIndexPartitionOK(root, accesses) || partitionExtraOK(root, accesses) {
 		return true
 	}
 	if consistentMutexGuards(accesses, funcs) {
@@ -295,16 +295,17 @@ func accessesGuardedType(root ssa.Value, accesses []dataAccess, funcs map[*ssa.F
 // values loaded out of atomic cells (separate heap objects) do not poison the
 // parent object's atomics-only proof.
 func objectGuardedRoots(roots []sharedRoot, funcs map[*ssa.Function]bool) bool {
-	return objectGuardedRootsAfter(nil, roots, funcs, nil, nil)
+	return objectGuardedRootsAfter(nil, roots, funcs, nil, nil, nil)
 }
 
 // mutexGuardsGoRootsAfter is mutexGuardsGoRoots ignoring spawner accesses that
-// dominate the go (construction / init before the value is shared).
-func mutexGuardsGoRootsAfter(pass *analysis.Pass, roots []sharedRoot, funcs map[*ssa.Function]bool, spawner *ssa.Function, g *ssa.Go) bool {
-	return objectGuardedRootsAfter(pass, roots, funcs, spawner, g)
+// dominate the go (construction / init before the value is shared) and
+// accesses in helpers that only run before that go.
+func mutexGuardsGoRootsAfter(pass *analysis.Pass, roots []sharedRoot, funcs map[*ssa.Function]bool, spawner *ssa.Function, g *ssa.Go, preShare map[*ssa.Function]bool) bool {
+	return objectGuardedRootsAfter(pass, roots, funcs, spawner, g, preShare)
 }
 
-func objectGuardedRootsAfter(pass *analysis.Pass, roots []sharedRoot, funcs map[*ssa.Function]bool, spawner *ssa.Function, g *ssa.Go) bool {
+func objectGuardedRootsAfter(pass *analysis.Pass, roots []sharedRoot, funcs map[*ssa.Function]bool, spawner *ssa.Function, g *ssa.Go, preShare map[*ssa.Function]bool) bool {
 	if len(roots) >= maxRootAliases {
 		if os.Getenv("SAFETYLINT_DEBUG") == "2" {
 			fmt.Fprintf(os.Stderr, "objectGuardedRootsAfter FAIL: alias cap (%d roots)\n", len(roots))
@@ -336,7 +337,7 @@ func objectGuardedRootsAfter(pass *analysis.Pass, roots []sharedRoot, funcs map[
 			}
 			// Pre-share construction and post-join teardown in the spawner
 			// are not concurrent accesses.
-			if spawnerNonConcurrent(acc, spawner, g) {
+			if spawnerNonConcurrent(acc, spawner, g) || skipPreShareAccess(acc, spawner, g, preShare) {
 				continue
 			}
 			seenAcc[acc.instr] = true
@@ -387,7 +388,7 @@ func objectGuardedRootsAfter(pass *analysis.Pass, roots []sharedRoot, funcs map[
 	}
 	// Partition must stay collective so sibling closure FreeVars of one buffer
 	// are checked for disjoint indexes together.
-	if len(dataRoots) > 0 && constIndexPartitionOK(dataRoots[0], accesses) {
+	if len(dataRoots) > 0 && (constIndexPartitionOK(dataRoots[0], accesses) || partitionExtraOK(dataRoots[0], accesses)) {
 		return true
 	}
 	if consistentMutexGuards(accesses, funcs) {
@@ -421,7 +422,7 @@ func objectGuardedRootsAfter(pass *analysis.Pass, roots []sharedRoot, funcs map[
 		if spawner != nil && g != nil {
 			var live []dataAccess
 			for _, acc := range rAcc {
-				if spawnerNonConcurrent(acc, spawner, g) {
+				if spawnerNonConcurrent(acc, spawner, g) || skipPreShareAccess(acc, spawner, g, preShare) {
 					continue
 				}
 				live = append(live, acc)
@@ -452,7 +453,7 @@ func objectGuardedRootsAfter(pass *analysis.Pass, roots []sharedRoot, funcs map[
 		if fieldMutexGuards(r, rAcc, funcs) {
 			continue
 		}
-		if stridePartitionOK(r, rAcc) {
+		if stridePartitionOK(r, rAcc) || partitionExtraOK(r, rAcc) {
 			continue
 		}
 		if leaseExclusiveOKAt(r, rAcc, funcs, spawner, g) {
@@ -722,6 +723,10 @@ func isAtomicValueType(t types.Type) bool {
 		return true
 	}
 	return false
+}
+
+func partitionExtraOK(root ssa.Value, accesses []dataAccess) bool {
+	return rangePartitionOK(root, accesses) || affineRangePartitionOK(root, accesses)
 }
 
 // constIndexPartitionOK allows concurrent writers that each Store through a
