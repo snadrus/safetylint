@@ -270,6 +270,7 @@ func singleOwnerFieldOK(root ssa.Value, accesses []dataAccess, funcs map[*ssa.Fu
 		reach := cache.reachable(closure)
 		sawOwner := false
 		valid := true
+		outsideMemo := map[*ssa.Function]bool{}
 		for _, acc := range accesses {
 			fn := acc.instr.Parent()
 			if fn == nil {
@@ -277,6 +278,15 @@ func singleOwnerFieldOK(root ssa.Value, accesses []dataAccess, funcs map[*ssa.Fu
 				break
 			}
 			if fn == closure || reach[fn] {
+				// The owner's own function is already exclusive
+				// (calledElsewhere). A helper in its call tree is not,
+				// when some caller outside that tree also runs it:
+				// go b.bump(); b.bumpLocked() executes the helper's
+				// store on both sides.
+				if fn != closure && runsOutsideOwner(fn, closure, reach, g, funcs, outsideMemo, map[*ssa.Function]bool{}) {
+					valid = false
+					break
+				}
 				sawOwner = true
 				continue
 			}
@@ -400,6 +410,58 @@ func pkgOfFuncs(funcs map[*ssa.Function]bool) *ssa.Package {
 		}
 	}
 	return nil
+}
+
+// runsOutsideOwner reports that fn, a helper of closure, also runs on a
+// call path that is not the owner goroutine. Callers inside the owner tree
+// count only when they themselves run outside it. A call that happens-before
+// the go has already returned.
+func runsOutsideOwner(fn, closure *ssa.Function, reach map[*ssa.Function]bool, g *ssa.Go, funcs map[*ssa.Function]bool, memo, visiting map[*ssa.Function]bool) bool {
+	if fn == nil || fn == closure {
+		return false
+	}
+	if v, ok := memo[fn]; ok {
+		return v
+	}
+	if visiting[fn] {
+		return false
+	}
+	visiting[fn] = true
+	outside := false
+	sites := 0
+	for caller := range funcs {
+		if caller == nil {
+			continue
+		}
+		for _, b := range caller.Blocks {
+			for _, instr := range b.Instrs {
+				c := callCommonOf(instr)
+				if c == nil || c.StaticCallee() != fn {
+					continue
+				}
+				sites++
+				if caller == closure || reach[caller] {
+					if runsOutsideOwner(caller, closure, reach, g, funcs, memo, visiting) {
+						outside = true
+					}
+					continue
+				}
+				if g != nil && g.Parent() == caller && instrBeforeInstr(instr, g) {
+					continue
+				}
+				if g != nil && callerPreSpawn(instr, nil, g.Parent()) {
+					continue
+				}
+				outside = true
+			}
+		}
+	}
+	if sites == 0 {
+		outside = true
+	}
+	delete(visiting, fn)
+	memo[fn] = outside
+	return outside
 }
 
 // calledElsewhere reports any call/defer/other-go of target besides g.

@@ -645,6 +645,10 @@ func (a *analyzer) checkShareEvent(callFn *ssa.Function, callInstr ssa.Instructi
 			accesses = append(accesses, acc)
 		}
 	}
+	// Kept so a later field-disjoint check still sees callee reads of a
+	// concurrent-safe field. Those loads are dropped below, and a rebinding
+	// store of that field would otherwise look uncontended.
+	raw := append([]dataAccess(nil), accesses...)
 	accesses = dropConcurrentSafeFieldAccesses(a.pass, accesses)
 	var outside []dataAccess
 	for _, acc := range accesses {
@@ -692,6 +696,12 @@ func (a *analyzer) checkShareEvent(callFn *ssa.Function, callInstr ssa.Instructi
 		}
 	}
 
+	// A store to a field the callee's goroutines never touch does not race.
+	// Go treats distinct struct fields as distinct variables.
+	if shareFieldsDisjoint(roots, outside, raw, calleeFn) {
+		return
+	}
+
 	// Refuse any caller write after the share event.
 	for _, acc := range outside {
 		if isWriteAccess(acc) {
@@ -710,6 +720,68 @@ func (a *analyzer) checkShareEvent(callFn *ssa.Function, callInstr ssa.Instructi
 			return
 		}
 	}
+}
+
+// shareFieldsDisjoint reports that every caller write after the share is a
+// store to a field, and no access in the callee's goroutines touches that
+// field or the whole object.
+func shareFieldsDisjoint(roots []sharedRoot, outside, raw []dataAccess, calleeFn map[*ssa.Function]bool) bool {
+	if len(calleeFn) == 0 {
+		return false
+	}
+	fields := map[int]bool{}
+	sawWrite := false
+	for _, acc := range outside {
+		if !acc.write {
+			continue
+		}
+		sawWrite = true
+		fi := sharedFieldOf(roots, acc)
+		if fi < 0 {
+			return false
+		}
+		fields[fi] = true
+	}
+	if !sawWrite {
+		return false
+	}
+	sawCallee := false
+	for _, acc := range raw {
+		parent := (*ssa.Function)(nil)
+		if acc.instr != nil {
+			parent = acc.instr.Parent()
+		}
+		if parent == nil || !calleeFn[parent] {
+			continue
+		}
+		sawCallee = true
+		fi := sharedFieldOf(roots, acc)
+		if fi >= 0 {
+			if fields[fi] {
+				return false
+			}
+			continue
+		}
+		// Loading the pointer to reach a field is not a use of every field.
+		// A call, store, or map update with no field addresses the whole object.
+		if _, ok := acc.instr.(*ssa.UnOp); ok && !acc.write {
+			continue
+		}
+		return false
+	}
+	return sawCallee
+}
+
+func sharedFieldOf(roots []sharedRoot, acc dataAccess) int {
+	for _, r := range roots {
+		if r.val == nil {
+			continue
+		}
+		if i := accessFieldIndex(r.val, acc); i >= 0 {
+			return i
+		}
+	}
+	return -1
 }
 
 func matchTiedGuard(roots []sharedRoot, m MutexField) (structuralGuard, bool) {

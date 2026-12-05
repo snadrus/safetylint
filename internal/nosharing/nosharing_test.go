@@ -162,5 +162,11 @@ func TestNosharing(t *testing.T) {
 		"good_share_peek",
 		"bad_share_poke",
 		"good_share_reflect",
+		"good_caller_lock",
+		"bad_caller_lock",
+		"good_share_otherfield",
+		"bad_share_samefield",
+		"good_go_otheralloc",
+		"bad_go_otheralloc",
 	)
 }

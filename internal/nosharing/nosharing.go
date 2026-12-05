@@ -359,6 +359,9 @@ func (a *analyzer) checkGoCallee(g *ssa.Go, spawner, callee *ssa.Function, globa
 			// Same-object peers only (not same-type): unrelated *T locals must
 			// not poison the lock proof. Pre-go construction stores in the
 			// spawner are before the share and are ignored.
+			// One proven root covers the other names at this go. Distinct
+			// objects are not both roots here: multi-caller parameters are
+			// not aliases (look(a) and look(b)).
 			if mutexGuardsGoRootsAfter(a.pass, sameObjectPeersGo(root.val, roots, spawner, g, allFuncs), allFuncs, spawner, g) {
 				for _, r := range roots {
 					seen["write:"+typeKey(r.val)] = true

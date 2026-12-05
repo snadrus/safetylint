@@ -138,6 +138,18 @@ func sameObjectPeersGo(focus ssa.Value, roots []sharedRoot, spawner *ssa.Functio
 	if obj := stripToObject(focus); obj != nil {
 		cells[obj] = true
 	}
+	callerCount := map[*ssa.Function]int{}
+	oneCaller := func(fn *ssa.Function) bool {
+		if fn == nil {
+			return false
+		}
+		n, ok := callerCount[fn]
+		if !ok {
+			n = staticCallerCount(fn, funcs)
+			callerCount[fn] = n
+		}
+		return n == 1
+	}
 	// Fixpoint: chase Alloc↔Parameter↔FreeVar aliases through call/go sites.
 	for changed := true; changed; {
 		changed = false
@@ -162,9 +174,14 @@ func sameObjectPeersGo(focus ssa.Value, roots []sharedRoot, spawner *ssa.Functio
 			for _, p := range paramsReceivingCell(c, funcs) {
 				add(p)
 			}
-			for _, x := range argsPassedAs(c, funcs) {
-				add(x)
-				add(stripToObject(x))
+			// Follow a parameter back to its argument only when that
+			// function has one static call site. look(a) and look(b) share
+			// a parameter, not an object; spawn(s) with one caller does.
+			if oneCaller(parentOf(c)) {
+				for _, x := range argsPassedAs(c, funcs) {
+					add(x)
+					add(stripToObject(x))
+				}
 			}
 			if g != nil {
 				for i, arg := range g.Common().Args {
@@ -207,7 +224,7 @@ func sameObjectPeersGo(focus ssa.Value, roots []sharedRoot, spawner *ssa.Functio
 		// object is a different object: both flowing into one callee
 		// parameter (e.g. a watcher-registration func) does not make them
 		// alias, so its accesses do not belong in this proof.
-		if allocPeerDisjoint(focus, r.val) {
+		if allocPeerDisjoint(focus, r.val) || distinctAllocPeer(focus, r.val) {
 			return
 		}
 		seen[r.val] = true
@@ -231,6 +248,30 @@ func sameObjectPeersGo(focus ssa.Value, roots []sharedRoot, spawner *ssa.Functio
 		}
 	}
 	return out
+}
+
+// distinctAllocPeer reports that focus and peer are two different Alloc
+// instructions of the same type. Each Alloc is its own object. A peer whose
+// allocated type merely embeds the focus type is left to allocPeerDisjoint,
+// which keeps it.
+func distinctAllocPeer(focus, peer ssa.Value) bool {
+	focusAlloc, ok := stripToObject(focus).(*ssa.Alloc)
+	if !ok {
+		return false
+	}
+	peerAlloc, ok := peer.(*ssa.Alloc)
+	if !ok || peerAlloc == focusAlloc {
+		return false
+	}
+	fp, ok := focusAlloc.Type().Underlying().(*types.Pointer)
+	if !ok {
+		return false
+	}
+	pp, ok := peerAlloc.Type().Underlying().(*types.Pointer)
+	if !ok {
+		return false
+	}
+	return types.Identical(fp.Elem(), pp.Elem())
 }
 
 // allocPeerDisjoint reports that peer is a distinct heap allocation whose
@@ -562,7 +603,49 @@ func syncReachableFromCall(callInstr ssa.Instruction) map[*ssa.Function]bool {
 	return out
 }
 
-// argsPassedAs returns concrete arguments passed to Parameter cell at call sites.
+// paramsReceivingCell finds Parameters of callees in funcs that are passed cell
+// at a static Call/Go/Defer site (same heap identity).
+func parentOf(v ssa.Value) *ssa.Function {
+	switch n := v.(type) {
+	case *ssa.Parameter:
+		return n.Parent()
+	case *ssa.Alloc:
+		return n.Parent()
+	case *ssa.FreeVar:
+		return n.Parent()
+	default:
+		return nil
+	}
+}
+
+func staticCallerCount(fn *ssa.Function, funcs map[*ssa.Function]bool) int {
+	if fn == nil {
+		return 0
+	}
+	n := 0
+	for caller := range funcs {
+		if caller == nil {
+			continue
+		}
+		for _, b := range caller.Blocks {
+			for _, instr := range b.Instrs {
+				c := callCommonOf(instr)
+				if c == nil {
+					continue
+				}
+				cal := c.StaticCallee()
+				if cal == fn || (cal != nil && cal.Origin() == fn) {
+					n++
+				}
+			}
+		}
+	}
+	return n
+}
+
+// argsPassedAs returns the concrete arguments passed to Parameter cell.
+// Callers must already know the parameter's function has one static call
+// site; otherwise those arguments are different objects.
 func argsPassedAs(cell ssa.Value, funcs map[*ssa.Function]bool) []ssa.Value {
 	p, ok := cell.(*ssa.Parameter)
 	if !ok || p.Parent() == nil {
@@ -586,15 +669,8 @@ func argsPassedAs(cell ssa.Value, funcs map[*ssa.Function]bool) []ssa.Value {
 		}
 		for _, b := range fn.Blocks {
 			for _, instr := range b.Instrs {
-				var c *ssa.CallCommon
-				switch in := instr.(type) {
-				case *ssa.Call:
-					c = in.Common()
-				case *ssa.Defer:
-					c = in.Common()
-				case *ssa.Go:
-					c = in.Common()
-				default:
+				c := callCommonOf(instr)
+				if c == nil {
 					continue
 				}
 				cal := c.StaticCallee()
@@ -611,8 +687,6 @@ func argsPassedAs(cell ssa.Value, funcs map[*ssa.Function]bool) []ssa.Value {
 	return out
 }
 
-// paramsReceivingCell finds Parameters of callees in funcs that are passed cell
-// at a static Call/Go/Defer site (same heap identity).
 func paramsReceivingCell(cell ssa.Value, funcs map[*ssa.Function]bool) []*ssa.Parameter {
 	if cell == nil {
 		return nil
@@ -707,6 +781,30 @@ func goParamBindings(g *ssa.Go, focus ssa.Value) []ssa.Value {
 const maxRootAliases = 128
 
 func expandRootAliases(roots []sharedRoot, funcs map[*ssa.Function]bool) []sharedRoot {
+	// A parameter reached from inside a function aliases the value passed in
+	// only when that function has a single static call site. Two calls
+	// (look(a) and look(b)) share a parameter and not an object.
+	oneCaller := map[*ssa.Function]bool{}
+	callers := map[*ssa.Function]int{}
+	for fn := range funcs {
+		if fn == nil {
+			continue
+		}
+		for _, b := range fn.Blocks {
+			for _, instr := range b.Instrs {
+				c := callCommonOf(instr)
+				if c == nil {
+					continue
+				}
+				if cal := c.StaticCallee(); cal != nil {
+					callers[cal]++
+				}
+			}
+		}
+	}
+	for cal, n := range callers {
+		oneCaller[cal] = n == 1
+	}
 	seen := map[ssa.Value]bool{}
 	var out []sharedRoot
 	capped := false
@@ -780,12 +878,14 @@ func expandRootAliases(roots []sharedRoot, funcs map[*ssa.Function]bool) []share
 						if i < len(cal.Params) {
 							param = cal.Params[i]
 						}
-						paramSeen := param != nil && seen[param]
 						// Method receivers / params that are only a package
 						// global under another SSA name are freeze-owned.
 						// Expanding them here causes shared_mem false positives
 						// at unrelated go sites and can merge distinct heap
 						// objects with the global through a shared Param.
+						// The reverse direction (parameter → every argument
+						// ever passed to it) is not an alias: look(a) and
+						// look(b) share a parameter, not an object.
 						argIsGlobal := isGlobalObject(arg) || (argObj != nil && isGlobalObject(argObj))
 						if argSeen {
 							if !argIsGlobal {
@@ -798,7 +898,7 @@ func expandRootAliases(roots []sharedRoot, funcs map[*ssa.Function]bool) []share
 								}
 							}
 						}
-						if paramSeen && !argIsGlobal {
+						if param != nil && seen[param] && oneCaller[cal] && !argIsGlobal {
 							add(arg, "alias of shared parameter")
 							if argObj != nil {
 								add(argObj, "alias of shared parameter")

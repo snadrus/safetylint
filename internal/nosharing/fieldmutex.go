@@ -32,6 +32,16 @@ func consistentMutexGuards(accesses []dataAccess, funcs map[*ssa.Function]bool) 
 				cands = append(cands, g)
 			}
 		}
+		// The access may sit in a helper that never locks because every
+		// caller already holds the mutex (cleanupIPLocked). An unexported
+		// function cannot be called from another package, so the call
+		// sites in funcs are the complete set.
+		for _, g := range guardsHeldByAllCallers(fn, funcs, heldCache) {
+			if !seen[g] {
+				seen[g] = true
+				cands = append(cands, g)
+			}
+		}
 	}
 	for _, g := range cands {
 		ok := true
@@ -79,9 +89,87 @@ func sameGuard(a, b guardKey) bool {
 	return ra != nil && rb != nil && ra == rb
 }
 
+// guardsHeldByAllCallers returns guards held at every static call and go
+// of fn. Empty unless fn is unexported and never used as a value: an
+// exported function, or one passed to another package, may run with no lock.
+func guardsHeldByAllCallers(fn *ssa.Function, funcs map[*ssa.Function]bool, heldCache map[*ssa.Function]map[ssa.Instruction]holdSet) []guardKey {
+	if fn == nil || fn.Object() == nil || fn.Object().Exported() || funcEscapes(fn) {
+		return nil
+	}
+	var sites []holdSet
+	for caller := range funcs {
+		if caller == nil || caller == fn {
+			continue
+		}
+		held, ok := heldCache[caller]
+		if !ok {
+			held = analyzeMustHold(caller)
+			heldCache[caller] = held
+		}
+		for _, b := range caller.Blocks {
+			for _, instr := range b.Instrs {
+				c := callCommonOf(instr)
+				if c == nil || c.StaticCallee() != fn {
+					continue
+				}
+				sites = append(sites, held[instr])
+			}
+		}
+	}
+	if len(sites) == 0 {
+		return nil
+	}
+	var out []guardKey
+	for g := range sites[0] {
+		if fnReleasesGuard(fn, g) {
+			continue
+		}
+		ok := true
+		for _, site := range sites[1:] {
+			if holdModeFor(site, g) == 0 {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+func callCommonOf(instr ssa.Instruction) *ssa.CallCommon {
+	switch in := instr.(type) {
+	case *ssa.Call:
+		return in.Common()
+	case *ssa.Defer:
+		return in.Common()
+	case *ssa.Go:
+		return in.Common()
+	default:
+		return nil
+	}
+}
+
+// funcEscapes reports that fn is stored, boxed, or passed as a value, so a
+// caller outside the static call sites may run it.
+func funcEscapes(fn *ssa.Function) bool {
+	refs := fn.Referrers()
+	if refs == nil {
+		return false
+	}
+	for _, ref := range *refs {
+		c := callCommonOf(ref)
+		if c == nil || c.StaticCallee() != fn || c.Value == fn {
+			return true
+		}
+	}
+	return false
+}
+
 // inheritHoldFromCallers reports a must-hold inherited from every same-package
 // call site when fn itself never releases that guard (caller-held lock across
-// a helper such as slk.unlock()).
+// a helper such as cleanupIPLocked).
 func inheritHoldFromCallers(fn *ssa.Function, g guardKey, funcs map[*ssa.Function]bool, heldCache map[*ssa.Function]map[ssa.Instruction]holdSet) holdMode {
 	if fn == nil || fnReleasesGuard(fn, g) {
 		return 0
