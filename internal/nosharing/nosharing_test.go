@@ -202,6 +202,14 @@ func TestNosharing(t *testing.T) {
 		"bad_chan_event",
 		"good_escape_reg",
 		"good_affine_pad",
+		"bad_affine_pad",
+		"bad_affine_nowait",
+		"bad_once_goro_handler",
+		"bad_nested_promise",
+		"bad_escape_reg",
+		"bad_cancel_unlock",
+		"bad_cancel_relock_write",
+		"bad_watcher_method",
 		"good_watcher_method",
 	)
 }

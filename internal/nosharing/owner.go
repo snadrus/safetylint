@@ -254,6 +254,20 @@ func singleOwnerFieldOK(root ssa.Value, accesses []dataAccess, funcs map[*ssa.Fu
 	}
 	rootCell := canonicalOwnedCell(root)
 	if rootCell == nil {
+		if p, ok := stripToObject(root).(*ssa.Parameter); ok {
+			if al := soleCallerAlloc(p, funcs); al != nil {
+				rootCell = al
+			}
+		}
+	}
+	if rootCell == nil {
+		return false
+	}
+	// The spawning function returns this object and the goroutine writes
+	// an exported field. Other packages can touch that field. Unexported
+	// fields stay inside this package, which the owner scan already
+	// covers. Mutex and atomic proofs are separate.
+	if allocReturned(rootCell) && writesExportedField(accesses) {
 		return false
 	}
 	for closure, g := range cache.owners {
@@ -261,7 +275,7 @@ func singleOwnerFieldOK(root ssa.Value, accesses []dataAccess, funcs map[*ssa.Fu
 		if spawnFn == nil {
 			continue
 		}
-		if !ownedObjectFresh(root, rootCell) {
+		if !ownedObjectFresh(root, rootCell, funcs) {
 			continue
 		}
 		if siblingTouchesField(cache, g, rootCell, field) {
@@ -341,6 +355,58 @@ func siblingTouchesField(cache *ownerCache, ownerGo *ssa.Go, cell ssa.Value, fie
 	return false
 }
 
+// allocReturned reports that the spawning function returns this alloc
+// (or a value derived from it).
+func allocReturned(cell ssa.Value) bool {
+	al, ok := cell.(*ssa.Alloc)
+	if !ok || al == nil || al.Parent() == nil {
+		return false
+	}
+	fn := al.Parent()
+	derived := deriveAddrs(al, map[*ssa.Function]bool{fn: true})
+	for _, b := range fn.Blocks {
+		for _, instr := range b.Instrs {
+			ret, ok := instr.(*ssa.Return)
+			if !ok {
+				continue
+			}
+			for _, r := range ret.Results {
+				if r == al || derived[r] || stripToObject(r) == al {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// writesExportedField reports a write of an exported struct field.
+// External packages can name that field on a returned pointer.
+func writesExportedField(accesses []dataAccess) bool {
+	for _, acc := range accesses {
+		if !acc.write {
+			continue
+		}
+		fa := fieldAddrOf(acc.addr)
+		if fa == nil {
+			if st, ok := acc.instr.(*ssa.Store); ok {
+				fa = fieldAddrOf(st.Addr)
+			}
+		}
+		if fa == nil {
+			continue
+		}
+		st, ok := underlyingStruct(fa.X.Type())
+		if !ok || fa.Field < 0 || fa.Field >= st.NumFields() {
+			return true
+		}
+		if st.Field(fa.Field).Exported() {
+			return true
+		}
+	}
+	return false
+}
+
 // canonicalOwnedCell resolves root to its Alloc cell (FreeVars via their
 // unique closure binding).
 func canonicalOwnedCell(root ssa.Value) ssa.Value {
@@ -369,7 +435,7 @@ func canonicalOwnedCell(root ssa.Value) ssa.Value {
 // ownedObjectFresh reports that the canonical cell is an Alloc, and if it is
 // a pointer cell every value stored into it is itself a local Alloc
 // (constructor literal), never a pointer loaded from shared state.
-func ownedObjectFresh(root ssa.Value, cell ssa.Value) bool {
+func ownedObjectFresh(root ssa.Value, cell ssa.Value, funcs map[*ssa.Function]bool) bool {
 	al, ok := cell.(*ssa.Alloc)
 	if !ok {
 		return false
@@ -394,11 +460,77 @@ func ownedObjectFresh(root ssa.Value, cell ssa.Value) bool {
 			if !ok || st.Addr != al {
 				continue
 			}
-			if _, isAlloc := stripToObject(st.Val).(*ssa.Alloc); !isAlloc {
-				return false
+			if _, isAlloc := stripToObject(st.Val).(*ssa.Alloc); isAlloc {
+				found = true
+				continue
 			}
-			found = true
+			// Closure capture of a method receiver. Fresh when every
+			// caller passes one local alloc (New's engine).
+			if param, ok := st.Val.(*ssa.Parameter); ok && soleCallerAlloc(param, funcs) != nil {
+				found = true
+				continue
+			}
+			return false
 		}
+	}
+	return found
+}
+
+// soleCallerAlloc reports the single local Alloc passed to p at every
+// static call of p's function. A pointer loaded from a map or global is
+// not that alloc, so the object is not known to be fresh.
+func soleCallerAlloc(p *ssa.Parameter, funcs map[*ssa.Function]bool) *ssa.Alloc {
+	if p == nil || p.Parent() == nil {
+		return nil
+	}
+	fn := p.Parent()
+	idx := -1
+	for i, param := range fn.Params {
+		if param == p {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return nil
+	}
+	var found *ssa.Alloc
+	n := 0
+	for caller := range funcs {
+		if caller == nil {
+			continue
+		}
+		for _, b := range caller.Blocks {
+			for _, instr := range b.Instrs {
+				var c *ssa.CallCommon
+				switch in := instr.(type) {
+				case *ssa.Call:
+					c = in.Common()
+				case *ssa.Defer:
+					c = in.Common()
+				case *ssa.Go:
+					c = in.Common()
+				default:
+					continue
+				}
+				cal := c.StaticCallee()
+				if cal == nil || (cal != fn && cal.Origin() != fn) {
+					continue
+				}
+				if idx >= len(c.Args) {
+					return nil
+				}
+				al, ok := stripToObject(c.Args[idx]).(*ssa.Alloc)
+				if !ok || (found != nil && al != found) {
+					return nil
+				}
+				found = al
+				n++
+			}
+		}
+	}
+	if n == 0 {
+		return nil
 	}
 	return found
 }

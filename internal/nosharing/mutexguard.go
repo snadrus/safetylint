@@ -251,6 +251,14 @@ func collectDataAccessesDeepPass(pass *analysis.Pass, root ssa.Value, funcs map[
 			}
 		}
 	}
+	// The caller of a constructor that spawns holds the same object
+	// (t := start(); t.TF = fn). Those writes are not on the alloc value.
+	for _, alias := range returnValueAliases(root, funcs) {
+		if alias == nil || alias == root || visiting[alias] {
+			continue
+		}
+		addAll(collectDataAccessesDeepPass(pass, alias, funcs, visiting))
+	}
 	return out
 }
 

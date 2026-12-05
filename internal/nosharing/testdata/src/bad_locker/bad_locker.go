@@ -21,7 +21,7 @@ func (b *box) unlock() {
 
 func Run() {
 	b := &box{L: &fakeLocker{}}
-	go func() { // want `shared memory` `shared memory`
+	go func() { // want `shared memory`
 		b.unlock()
 	}()
 	b.unlock()

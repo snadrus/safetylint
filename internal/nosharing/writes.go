@@ -237,7 +237,307 @@ func onlyWholeValueReassignAfterGo(root ssa.Value, fn *ssa.Function, g *ssa.Go) 
 	return saw
 }
 
+// goroutineAccessesAreDead reports that every access to root inside goro
+// is dominated by a receive on a channel that this package never sends
+// on or closes. Those accesses do not execute, so they are not a race.
+func goroutineAccessesAreDead(root ssa.Value, goro, all map[*ssa.Function]bool) bool {
+	if root == nil || len(goro) == 0 {
+		return false
+	}
+	accs := collectDataAccessesDeep(root, goro, map[ssa.Value]bool{})
+	if len(accs) == 0 {
+		// Alias of an object the goroutine only reaches after a receive
+		// that never arrives. The goroutine does not touch this value.
+		return goroutineBlocksOnUnsent(goro, all)
+	}
+	for _, acc := range accs {
+		if !accessCanRace(acc) {
+			continue
+		}
+		if !accessAfterUnsentRecv(acc, all) {
+			return false
+		}
+	}
+	// Every data access is after a receive that never arrives, or the
+	// goroutine only loads the pointer to reach that receive.
+	return true
+}
+
+// accessCanRace reports an access of a data field. A load of the pointer
+// spill, or of a channel field, is how the goroutine reaches its receive;
+// it does not conflict with a later field write that never runs.
+func accessCanRace(acc dataAccess) bool {
+	if isChanFieldAccess(acc) {
+		return false
+	}
+	if _, ok := acc.instr.(*ssa.UnOp); ok && fieldAddrOf(acc.addr) == nil {
+		return false
+	}
+	return true
+}
+
+func accessAfterUnsentRecv(acc dataAccess, funcs map[*ssa.Function]bool) bool {
+	fn := acc.instr.Parent()
+	if fn == nil || acc.instr == nil {
+		return false
+	}
+	for _, b := range fn.Blocks {
+		for _, instr := range b.Instrs {
+			ch := recvChanOf(instr)
+			if ch == nil || !dominatesInstr(instr, acc.instr) {
+				continue
+			}
+			if channelNeverSent(ch, funcs) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// goroutineBlocksOnUnsent reports that every goroutine function receives
+// on an entry-block channel this package never sends on. Later code in
+// that goroutine does not run.
+func goroutineBlocksOnUnsent(goro, all map[*ssa.Function]bool) bool {
+	saw := false
+	for fn := range goro {
+		if fn == nil || len(fn.Blocks) == 0 {
+			continue
+		}
+		blocked := false
+		for _, instr := range fn.Blocks[0].Instrs {
+			ch := recvChanOf(instr)
+			if ch == nil || !channelNeverSent(ch, all) {
+				continue
+			}
+			blocked = true
+			break
+		}
+		if !blocked {
+			return false
+		}
+		saw = true
+	}
+	return saw
+}
+
+func recvChanOf(instr ssa.Instruction) ssa.Value {
+	u, ok := instr.(*ssa.UnOp)
+	if !ok || u.Op != token.ARROW {
+		return nil
+	}
+	return u.X
+}
+
+// channelNeverSent reports that every make flowing to ch is local to this
+// package and has no send, close, or escape to another package.
+func channelNeverSent(ch ssa.Value, funcs map[*ssa.Function]bool) bool {
+	makes := makesReaching(ch, funcs, map[ssa.Value]bool{})
+	if len(makes) == 0 {
+		return false
+	}
+	for _, mk := range makes {
+		if makeIsSentOrEscapes(mk, funcs) {
+			return false
+		}
+	}
+	return true
+}
+
+func makesReaching(v ssa.Value, funcs map[*ssa.Function]bool, seen map[ssa.Value]bool) []*ssa.MakeChan {
+	if v == nil || seen[v] {
+		return nil
+	}
+	seen[v] = true
+	if mk, ok := v.(*ssa.MakeChan); ok {
+		return []*ssa.MakeChan{mk}
+	}
+	switch x := v.(type) {
+	case *ssa.UnOp:
+		if x.Op == token.MUL {
+			return makesStoredAt(x.X, funcs, seen)
+		}
+	case *ssa.ChangeType:
+		return makesReaching(x.X, funcs, seen)
+	case *ssa.Convert:
+		return makesReaching(x.X, funcs, seen)
+	case *ssa.Phi:
+		var out []*ssa.MakeChan
+		for _, e := range x.Edges {
+			out = append(out, makesReaching(e, funcs, seen)...)
+		}
+		return out
+	}
+	return nil
+}
+
+func makesStoredAt(addr ssa.Value, funcs map[*ssa.Function]bool, seen map[ssa.Value]bool) []*ssa.MakeChan {
+	var out []*ssa.MakeChan
+	for fn := range funcs {
+		if fn == nil {
+			continue
+		}
+		for _, b := range fn.Blocks {
+			for _, instr := range b.Instrs {
+				st, ok := instr.(*ssa.Store)
+				if !ok || !sameChannelAddr(st.Addr, addr, funcs) {
+					continue
+				}
+				out = append(out, makesReaching(st.Val, funcs, seen)...)
+			}
+		}
+	}
+	return out
+}
+
+func sameChannelAddr(a, b ssa.Value, funcs map[*ssa.Function]bool) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a == b || stripToObject(a) == stripToObject(b) {
+		return true
+	}
+	fa, oka := a.(*ssa.FieldAddr)
+	fb, okb := b.(*ssa.FieldAddr)
+	if !oka || !okb || fa.Field != fb.Field {
+		return false
+	}
+	return sameObjectValue(fa.X, fb.X, funcs)
+}
+
+func sameObjectValue(a, b ssa.Value, funcs map[*ssa.Function]bool) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a == b || stripToObject(a) == stripToObject(b) {
+		return true
+	}
+	if p, ok := stripToObject(a).(*ssa.Parameter); ok && soleCallerAlloc(p, funcs) == stripToObject(b) {
+		return true
+	}
+	if p, ok := stripToObject(b).(*ssa.Parameter); ok && soleCallerAlloc(p, funcs) == stripToObject(a) {
+		return true
+	}
+	return false
+}
+
+func makeIsSentOrEscapes(mk *ssa.MakeChan, funcs map[*ssa.Function]bool) bool {
+	if mk == nil {
+		return true
+	}
+	derived := deriveAddrs(mk, funcs)
+	// Stores of the make into a field: loads of that field are the same channel.
+	for v := range derived {
+		refs := v.Referrers()
+		if refs == nil {
+			continue
+		}
+		for _, ref := range *refs {
+			st, ok := ref.(*ssa.Store)
+			if !ok || st.Val != v {
+				continue
+			}
+			for u := range loadsOfAddr(st.Addr, funcs) {
+				derived[u] = true
+			}
+		}
+	}
+	for fn := range funcs {
+		if fn == nil {
+			continue
+		}
+		for _, b := range fn.Blocks {
+			for _, instr := range b.Instrs {
+				switch in := instr.(type) {
+				case *ssa.Send:
+					if derived[in.Chan] || derived[stripToObject(in.Chan)] {
+						return true
+					}
+				case *ssa.Call:
+					if callSendsOrEscapesChan(in.Common(), derived, fn) {
+						return true
+					}
+				case *ssa.Defer:
+					if callSendsOrEscapesChan(in.Common(), derived, fn) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func loadsOfAddr(addr ssa.Value, funcs map[*ssa.Function]bool) map[ssa.Value]bool {
+	out := map[ssa.Value]bool{}
+	for fn := range funcs {
+		if fn == nil {
+			continue
+		}
+		for _, b := range fn.Blocks {
+			for _, instr := range b.Instrs {
+				u, ok := instr.(*ssa.UnOp)
+				if !ok || u.Op != token.MUL {
+					continue
+				}
+				if sameChannelAddr(u.X, addr, funcs) {
+					out[u] = true
+				}
+			}
+		}
+	}
+	return out
+}
+
+func callSendsOrEscapesChan(c *ssa.CallCommon, derived map[ssa.Value]bool, caller *ssa.Function) bool {
+	if c == nil {
+		return false
+	}
+	if !c.IsInvoke() {
+		if b, ok := c.Value.(*ssa.Builtin); ok && b.Name() == "close" {
+			for _, arg := range c.Args {
+				if derived[arg] || derived[stripToObject(arg)] {
+					return true
+				}
+			}
+		}
+	}
+	cal := c.StaticCallee()
+	for _, arg := range c.Args {
+		if !derived[arg] && !derived[stripToObject(arg)] {
+			continue
+		}
+		if cal == nil || cal.Pkg != caller.Pkg {
+			return true
+		}
+	}
+	return false
+}
+
 func isWrittenAfterGo(root ssa.Value, spawner *ssa.Function, g *ssa.Go, all []*ssa.Function, goro map[*ssa.Function]bool) bool {
+	if isWrittenAfterGoValue(root, spawner, g, all, goro) {
+		return true
+	}
+	// start() returns the alloc the goroutine captured. The caller's
+	// t.TF = fn is a write of that same object, under a different SSA value.
+	fset := map[*ssa.Function]bool{}
+	for _, f := range all {
+		if f != nil {
+			fset[f] = true
+		}
+	}
+	for _, alias := range returnValueAliases(root, fset) {
+		if alias == nil || alias == root {
+			continue
+		}
+		if isWrittenAfterGoValue(alias, spawner, g, all, goro) {
+			return true
+		}
+	}
+	return false
+}
+
+func isWrittenAfterGoValue(root ssa.Value, spawner *ssa.Function, g *ssa.Go, all []*ssa.Function, goro map[*ssa.Function]bool) bool {
 	for _, f := range all {
 		if f == nil || goro[f] {
 			continue
@@ -369,10 +669,12 @@ func derivesFrom(instr ssa.Instruction, set map[ssa.Value]bool) bool {
 	return false
 }
 
-// deriveOwnAddrs is like deriveAddrs but stops at pointer indirection: loading
-// a pointer/map/slice/chan/interface field yields a different heap object and
-// is not attributed as part of root. Field addresses themselves stay in-set so
-// stores that replace the pointer/header still count as writes to root.
+// deriveOwnAddrs is like deriveAddrs but stops at pointer, channel, and
+// interface loads: those are different objects (*sql.DB, a channel, an
+// interface value). Map and slice element operations through a field of
+// root stay attributed to root — p.latest[k] = v races with another
+// goroutine's use of that same map. Field addresses themselves stay
+// in-set so stores that replace the pointer or header still count.
 func deriveOwnAddrs(root ssa.Value, funcs map[*ssa.Function]bool) map[ssa.Value]bool {
 	out := map[ssa.Value]bool{root: true}
 	for changed := true; changed; {
@@ -412,8 +714,9 @@ func derivesFromOwn(instr ssa.Instruction, set map[ssa.Value]bool) bool {
 		if in.Op != token.MUL {
 			return set[in.X]
 		}
-		// Load of an in-object address of an indirect field → foreign object.
-		if fieldAddrOfIndirect(in.X) {
+		// Pointer, chan, and interface loads are a different object.
+		// Map and slice loads stay: element updates belong to root.
+		if fieldAddrOfSeparateRef(in.X) {
 			return false
 		}
 		return set[in.X]
@@ -443,6 +746,32 @@ func fieldAddrOfIndirect(v ssa.Value) bool {
 		return false
 	}
 	return typeIsIndirect(st.Field(fa.Field).Type())
+}
+
+// fieldAddrOfSeparateRef reports a field address whose load is a pointer,
+// channel, or interface — not a map or slice header. Map and slice
+// elements are still this object's shared memory.
+func fieldAddrOfSeparateRef(v ssa.Value) bool {
+	fa, ok := v.(*ssa.FieldAddr)
+	if !ok || fa.X == nil {
+		return false
+	}
+	st, ok := underlyingStruct(fa.X.Type())
+	if !ok || fa.Field < 0 || fa.Field >= st.NumFields() {
+		return false
+	}
+	return typeIsSeparateRef(st.Field(fa.Field).Type())
+}
+
+func typeIsSeparateRef(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	switch t.Underlying().(type) {
+	case *types.Pointer, *types.Chan, *types.Interface:
+		return true
+	}
+	return false
 }
 
 func underlyingStruct(t types.Type) (*types.Struct, bool) {

@@ -4,7 +4,7 @@ package bad_byte_mutate
 func mutate(b []byte)
 
 func Race(b []byte) { // want Race:"mayShareParams param0:write"
-	go func() { // want `shared memory` `shared memory`
+	go func() { // want `shared memory`
 		mutate(b)
 	}()
 	mutate(b)

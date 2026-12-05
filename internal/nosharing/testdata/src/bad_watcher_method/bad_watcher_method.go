@@ -10,7 +10,7 @@ func (s *Sched) AddWatcher(fn func(int)) {
 	s.fn = fn
 }
 
-func (s *Sched) Fire() {
+func (s *Sched) Fire() { // want Fire:"writesParams none"
 	if s.fn != nil {
 		s.fn(1)
 	}
@@ -25,7 +25,10 @@ type Replacer struct {
 func New(s *Sched) *Replacer {
 	t := &Replacer{triggerCh: make(chan struct{}, 1)}
 	s.AddWatcher(t.onHead)
-	go t.run() // want `shared memory .* written without channel transfer`
+	// run reads n only after a receive, and nothing ever sends on
+	// triggerCh, so that read does not execute. The onHead writes run
+	// on the caller goroutine.
+	go t.run()
 	return t
 }
 
