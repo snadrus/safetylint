@@ -1,0 +1,91 @@
+# Next memsafe proofs
+
+The annotated Curio snapshot still reports 14 diagnostics after caller-held
+locks, disjoint fields, and one-caller aliases. One of those sites is a real
+data race in Curio (`PeerHTTP.onConnect`, and the same hole in
+`pipetest.PipeNode`) and is fixed in Curio, not by weakening the checker.
+The other sites are proof gaps. None of them should be cleared with a
+Curio-specific special case.
+
+## Per-field single owner
+
+`Provider.announceURLs` and `Provider.latest` are read and written only from
+`startPublishing` / `publishHead` / `publishhttp`, which run on the one
+goroutine started by `StartPublishing`. HTTP handlers on the same `Provider`
+touch `providerInfos` under `p.mu`. The object-level proof fails because the
+object is shared, then reports the unlocked slice store.
+
+A field whose every access stays inside one goroutine is not racing with a
+sibling field that is shared under a lock. The proof has to be per field.
+Do not treat the slice store as guarded just because a different field is.
+
+## Atomic cursor, disjoint slots
+
+`PrefetchReader` publishes ring slots with `atomic.Uint64` cursors and plain
+byte stores: the worker writes `buffer[(writePos+i)%n]` and then
+`writePtr.Add`, and `Read` loads `writePtr` before it copies those bytes.
+That is happens-before plus a disjoint index range, not a mutex.
+
+The proof has to show the stored indexes stay inside the range the cursor
+publishes, and that the atomic add/load orders the plain byte accesses.
+`Close` nils `buffer` after the worker exits; a concurrent `Read` is a
+separate question and is not this proof.
+
+## A call that returned before this go
+
+`go chainSched.Run` is preceded by constructor calls inside `buildPDPTasks`
+(`NewWatcher*`, `NewProveTask`, `NewPDPv0Watcher`) that take the scheduler.
+Those calls return before this `go`. `AppendTasks` calls `buildPDPTasks` too,
+and that caller can run while a scheduler is already in `Run`, so dropping
+every write in `buildPDPTasks` would hide a real race.
+
+The proof has to be about this go: the call returned before it, and no other
+static caller of that constructor can run concurrently with this goroutine.
+
+## A retained value with an untouched field
+
+`RegisterTasks` passes `*Deps` into `buildPDPTasks`, which starts the PDP
+watcher, and the caller then stores `d.MachineID` and `d.EthSender`. Those
+are distinct fields from the ones the watcher reads. The share check still
+reports because a callee that retains the pointer is treated as touching the
+whole value.
+
+Accept the store when every access reachable from the retained goroutines is
+on some other field, and a call or store with no field still rejects the
+proof.
+
+## Constructor stores happen-before the inner closure
+
+`startPeering` fills the peering struct and then starts a closure; the inner
+goroutine's spawner is that closure, so the fill looks like a write from
+another function. `makeDealProvider` is the same shape for `DealProvider`:
+the constructor stores, then `go checkMinerInfos`, and the spill of the
+pointer is what gets reported.
+
+Stores in the function that created the closure, before the `go`, happen
+before that goroutine, including through one spill of the pointer. Stores
+after the `go`, and stores in some other caller, still count.
+
+## A copied callback
+
+These gos call a `func` value, so the callee is not a static function:
+
+- `deps/config/dynamic.go` `go notifier()`
+- `lib/harmony_peer_http/peer.go` `go onConnect(...)`
+- `harmony/harmonytask/test_support.go` and `pipetest/pipetest.go`
+- `tasks/message/watch.go` `go fn()` over the copied `onLanded` slice
+
+When the value was copied out of a locked field and every assignment of that
+field in the package is a known function or a closure whose body is in the
+package, analyze those bodies. A func value that arrives from another package,
+or that is stored where an unknown write can replace it, stays unproven.
+
+## Left as they are
+
+`harmony/harmonydb/admin_sql.go` imports `unsafe`. That is the escape-hatch
+check, not a sharing proof.
+
+`scripts/fiximports` passes the package-level `newline` slice to
+`regexp.ReplaceAll`. The replacement is not mutated. Classifying that
+argument as a write is why the global is reported. A pure reader of a
+package-level `[]byte` is not a write of the global.
