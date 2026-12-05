@@ -15,7 +15,7 @@ func clone(m map[string]int) map[string]int {
 	return out
 }
 
-func Enable(obj map[string]int) {
+func Enable(obj map[string]int) { // want Enable:"writesParams none"
 	r := &root{tree: obj}
 	r.tree = clone(obj)
 	go r.monitor()

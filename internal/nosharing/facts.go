@@ -133,6 +133,10 @@ type HotGlobal struct {
 type WritesParams struct {
 	Recv   bool  // method receiver may be written
 	Params []int // signature parameter indices that may be written
+	// Read is set when the function takes a pointer-ish parameter and
+	// writes through none of them. An empty fact would be the zero value,
+	// which importers cannot tell from "this package was not analyzed".
+	Read bool
 }
 
 func (*WritesParams) AFact() {}

@@ -11,8 +11,8 @@ type state struct {
 	n int
 }
 
-func (s *state) Lock()   { s.Mutex.Lock() }
-func (s *state) Unlock() { s.Mutex.Unlock() }
+func (s *state) Lock()   { s.Mutex.Lock() }   // want Lock:"writesParams none"
+func (s *state) Unlock() { s.Mutex.Unlock() } // want Unlock:"writesParams none"
 
 var st state
 

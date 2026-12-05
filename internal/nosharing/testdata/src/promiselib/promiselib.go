@@ -41,7 +41,7 @@ func (p *Promise[T]) Val(ctx context.Context) T {
 	}
 }
 
-func (p *Promise[T]) IsSet() bool {
+func (p *Promise[T]) IsSet() bool { // want IsSet:"writesParams none"
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.done != nil

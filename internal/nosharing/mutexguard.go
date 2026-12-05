@@ -411,20 +411,37 @@ func collectDataAccessesPass(pass *analysis.Pass, root ssa.Value, funcs map[*ssa
 			// tolerates the call wherever it happens (same precedence as
 			// writeViaCall); otherwise a WritesParams Fact from the defining
 			// package classifies the argument precisely (read-only helper vs
-			// mutator) instead of the pessimistic write below.
+			// mutator) instead of the pessimistic write below. A known read
+			// does not excuse a later argument of the same object that the
+			// fact says is written, or that has no fact.
+			var readArg ssa.Value
+			unknown := false
 			for _, arg := range c.Args {
 				if !derived[arg] || isMutexFieldAddr(arg) {
 					continue
 				}
 				if isConcurrentSafeType(pass, arg.Type()) {
-					add(instr, arg, false)
-					return
+					if readArg == nil {
+						readArg = arg
+					}
+					continue
 				}
 				if known, w := writesParamsFact(pass, c, arg); known {
-					add(instr, arg, w)
-					return
+					if w {
+						add(instr, arg, true)
+						return
+					}
+					if readArg == nil {
+						readArg = arg
+					}
+					continue
 				}
+				unknown = true
 				break
+			}
+			if !unknown && readArg != nil {
+				add(instr, readArg, false)
+				return
 			}
 		}
 		if c.IsInvoke() {

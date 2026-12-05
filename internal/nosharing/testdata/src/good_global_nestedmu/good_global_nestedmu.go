@@ -55,7 +55,7 @@ func (n *notifier) inform(k, v int) {
 	n.staged[k] = v
 }
 
-func Subscribe(k int, fn func()) {
+func Subscribe(k int, fn func()) { // want Subscribe:"writesParams none"
 	reg.cdmx.Lock()
 	defer reg.cdmx.Unlock()
 	reg.subs[k] = fn

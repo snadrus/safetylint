@@ -14,7 +14,7 @@ type engine struct {
 	seen   map[int]bool
 }
 
-func New(names []string) *engine {
+func New(names []string) *engine { // want New:"writesParams none"
 	e := &engine{
 		events: make(chan event, 8),
 		names:  map[string]bool{},
@@ -38,7 +38,7 @@ func (e *engine) startLoop() {
 	}()
 }
 
-func (e *engine) Emit(name string, id int) {
+func (e *engine) Emit(name string, id int) { // want Emit:"writesParams none"
 	e.events <- event{name: name, id: id}
 }
 

@@ -13,7 +13,7 @@ func (c *Counter) Inc() {
 	c.n++
 }
 
-func (c *Counter) Get() int {
+func (c *Counter) Get() int { // want Get:"writesParams none"
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.n

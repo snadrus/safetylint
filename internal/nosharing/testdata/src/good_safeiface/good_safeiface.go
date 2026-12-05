@@ -46,7 +46,7 @@ func (l *local) redeclare(ctx context.Context) {
 	}
 }
 
-func Run(ctx context.Context) { // want Run:"mayShareParams param0:read"
+func Run(ctx context.Context) { // want Run:"mayShareParams param0:read" Run:"writesParams none"
 	l := newLocal(&safeifacelib.SafeStore{})
 	l.open(ctx)
 }

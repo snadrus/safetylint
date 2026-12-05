@@ -4,7 +4,7 @@ import "errors"
 
 var errorTypes = []error{errors.New("a"), errors.New("b")}
 
-func Retry[T any](errs []error, f func() (T, error)) (T, error) {
+func Retry[T any](errs []error, f func() (T, error)) (T, error) { // want Retry:"writesParams none"
 	var zero T
 	_, _ = errs[0], f
 	return zero, nil

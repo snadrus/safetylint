@@ -113,6 +113,10 @@ var stdlibEffects = map[string]stdlibShape{
 	// not a concurrent write of the buffer contents).
 	"github.com/libp2p/go-buffer-pool.Get": {args: []operandEffect{effectNone}},
 	"github.com/libp2p/go-buffer-pool.Put": {args: []operandEffect{effectRead}},
+
+	// ValueOf boxes its argument and does not write through it. Later
+	// Value.Set calls are methods on the Value, not on this argument.
+	"reflect.ValueOf": {args: []operandEffect{effectRead}},
 }
 
 // stdlibReadOnly lists bodyless GOROOT helpers that only read map/slice

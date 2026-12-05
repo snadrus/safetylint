@@ -13,7 +13,7 @@ type engine struct {
 	done map[string]bool
 }
 
-func New(names []string) *engine {
+func New(names []string) *engine { // want New:"writesParams none"
 	e := &engine{
 		names: map[string]int{},
 		done:  map[string]bool{},
@@ -37,7 +37,7 @@ func (e *engine) start() {
 	}()
 }
 
-func (e *engine) Done(n string) bool {
+func (e *engine) Done(n string) bool { // want Done:"writesParams none"
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.done[n]

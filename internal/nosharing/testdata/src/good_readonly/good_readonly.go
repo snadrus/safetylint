@@ -14,7 +14,7 @@ func Run(cfg Config) int { // want Run:"mayShareParams param0:read"
 	return <-ch
 }
 
-func RunPtr(cfg *Config) int { // want RunPtr:"mayShareParams param0:read"
+func RunPtr(cfg *Config) int { // want RunPtr:"mayShareParams param0:read" RunPtr:"writesParams none"
 	ch := make(chan int, 1)
 	go func() {
 		// cfg pointer captured but never written through.

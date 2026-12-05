@@ -12,7 +12,7 @@ type sink interface {
 
 type nopSink struct{ pad [1]*int }
 
-func (*nopSink) Note(string) {}
+func (*nopSink) Note(string) {} // want Note:"writesParams none"
 
 type reg struct {
 	mu    sync.Mutex

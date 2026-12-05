@@ -155,5 +155,12 @@ func TestNosharing(t *testing.T) {
 		"good_share_forward",
 		"bad_share_forward",
 		"good_share_byvalue",
+		"good_share_loop",
+		"good_share_field",
+		"bad_share_field",
+		"boxlib",
+		"good_share_peek",
+		"bad_share_poke",
+		"good_share_reflect",
 	)
 }

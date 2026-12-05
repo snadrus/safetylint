@@ -8,9 +8,10 @@ import (
 // exportParamWriteFacts publishes WritesParams on functions in this package
 // so other packages can decide whether a pointer call mutates its argument.
 // partialOnly limits export to partial writers (some pointer-ish params
-// written, some not — the fr32.Pad shape stride proofs need); the callers'
-// pessimistic default already covers all-write functions and full export
-// from fully-analyzed packages would drown analysistest fixtures.
+// written, some not — the fr32.Pad shape) and pure readers (Read set,
+// no params). All-write functions stay unpublished: the caller's pessimistic
+// default already covers them, and publishing every function would drown
+// analysistest fixtures.
 func (a *analyzer) exportParamWriteFacts(partialOnly bool) {
 	if a.pass == nil || !factsEnabled() {
 		return
@@ -24,7 +25,14 @@ func (a *analyzer) exportParamWriteFacts(partialOnly bool) {
 			continue
 		}
 		fact := a.computeWritesParams(fn)
-		if partialOnly && !partialWriter(fn, fact) {
+		// Partial writers (one pointer param written, another not) and
+		// pure readers. A missing fact stays pessimistic, so a reader must
+		// publish Read or every call site looks like a write. Functions
+		// that write every pointer param still publish nothing.
+		if readsOnly(fn, fact) {
+			fact.Read = true
+		}
+		if partialOnly && !partialWriter(fn, fact) && !fact.Read {
 			continue
 		}
 		a.pass.ExportObjectFact(obj, fact)
@@ -52,26 +60,82 @@ func partialWriter(fn *ssa.Function, fact *WritesParams) bool {
 	return written < pointerish
 }
 
+// readsOnly reports a function that takes at least one pointer-ish
+// parameter and writes through none of them, receiver included.
+func readsOnly(fn *ssa.Function, fact *WritesParams) bool {
+	if fn == nil || fact == nil || fact.Recv || len(fact.Params) > 0 {
+		return false
+	}
+	for _, p := range fn.Params {
+		if p != nil && mayContainPointers(p.Type()) {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *analyzer) computeWritesParams(fn *ssa.Function) *WritesParams {
 	fact := &WritesParams{}
 	funcs := map[*ssa.Function]bool{fn: true}
+	if fn != nil && fn.Pkg != nil {
+		for f := range goroutineReachableFrom(fn, fn.Pkg) {
+			funcs[f] = true
+		}
+	}
 	for i, p := range fn.Params {
 		if p == nil || !mayContainPointers(p.Type()) {
 			continue
 		}
-		if a.writtenIn(p, funcs, true) {
-			if fn.Signature.Recv() != nil && i == 0 {
-				fact.Recv = true
-			} else {
-				idx := i
-				if fn.Signature.Recv() != nil {
-					idx = i - 1
-				}
-				fact.Params = append(fact.Params, idx)
+		// The parameter itself is often only stored into a spill cell
+		// (closure capture, address taken). Writes happen through the
+		// loaded copy and through goroutines the function starts.
+		written := a.paramWritten(p, funcs)
+		if !written {
+			continue
+		}
+		if fn.Signature.Recv() != nil && i == 0 {
+			fact.Recv = true
+		} else {
+			idx := i
+			if fn.Signature.Recv() != nil {
+				idx = i - 1
 			}
+			fact.Params = append(fact.Params, idx)
 		}
 	}
 	return fact
+}
+
+// paramWritten reports whether any copy of p — the parameter, a load from
+// a cell it was stored into, or a closure free var bound to that cell — is
+// written in funcs, including writes through pointer, map, and slice fields
+// reached from that copy. A nested map update is a write through the
+// parameter even though the map is its own allocation.
+func (a *analyzer) paramWritten(p ssa.Value, funcs map[*ssa.Function]bool) bool {
+	var pass *analysis.Pass
+	if a != nil {
+		pass = a.pass
+	}
+	roots := []ssa.Value{p}
+	aliases := shareValueAliases(p, funcs)
+	// The alias walk gives up past its cap. An unseen copy may be written.
+	if len(aliases) >= maxRootAliases {
+		return true
+	}
+	for _, r := range aliases {
+		if r.val != nil {
+			roots = append(roots, r.val)
+		}
+	}
+	visiting := map[ssa.Value]bool{}
+	for _, r := range roots {
+		for _, acc := range collectDataAccessesDeepPass(pass, r, funcs, visiting) {
+			if acc.write {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // writesParamsFact reports whether a WritesParams Fact answers whether c

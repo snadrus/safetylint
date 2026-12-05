@@ -6,7 +6,7 @@ type engine struct {
 	names map[string]int
 }
 
-func New(names []string) *engine {
+func New(names []string) *engine { // want New:"writesParams none"
 	e := &engine{names: map[string]int{}}
 	e.start() // want `shared memory`
 	for i, n := range names {

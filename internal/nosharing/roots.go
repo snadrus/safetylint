@@ -316,7 +316,10 @@ func shareValueAliases(focus ssa.Value, funcs map[*ssa.Function]bool) []sharedRo
 		return nil
 	}
 	alias := map[ssa.Value]bool{focus: true}
-	if obj := stripToObject(focus); sharedReference(obj) {
+	// The allocation focus points into. A load is not walked: the spill
+	// local or pointer-field slot it came from is a different object, and
+	// storing a new pointer there does not mutate the one that was shared.
+	if obj := shareObject(focus); obj != focus && sharedReference(obj) {
 		alias[obj] = true
 	}
 	holders := map[ssa.Value]bool{}
@@ -403,6 +406,35 @@ func shareValueAliases(focus ssa.Value, funcs map[*ssa.Function]bool) []sharedRo
 		out = append(out, sharedRoot{val: v, reason: "shared reference"})
 	}
 	return out
+}
+
+// shareObject walks field and index addresses out to the allocation they
+// sit in. It stops at a load: the loaded pointer is the shared reference,
+// and the cell it was loaded from is only a holder.
+func shareObject(v ssa.Value) ssa.Value {
+	for v != nil {
+		switch x := v.(type) {
+		case *ssa.FieldAddr:
+			v = x.X
+		case *ssa.IndexAddr:
+			v = x.X
+		case *ssa.Slice:
+			v = x.X
+		case *ssa.ChangeType:
+			v = x.X
+		case *ssa.Convert:
+			v = x.X
+		case *ssa.MakeInterface:
+			v = x.X
+		case *ssa.ChangeInterface:
+			v = x.X
+		case *ssa.TypeAssert:
+			v = x.X
+		default:
+			return v
+		}
+	}
+	return v
 }
 
 // reachesAlias reports whether v is an alias or is derived from one by

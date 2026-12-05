@@ -1,7 +1,9 @@
 package nosharing
 
 import (
+	"fmt"
 	"go/types"
+	"os"
 	"sort"
 
 	"golang.org/x/tools/go/ssa"
@@ -629,7 +631,7 @@ func (a *analyzer) checkShareEvent(callFn *ssa.Function, callInstr ssa.Instructi
 		if isChanType(r.val.Type()) || isWhitelistedSync(r.val) || isSyncMutex(r.val) || a.isConcurrentSafeValue(r.val) {
 			continue
 		}
-		for _, acc := range collectDataAccessesDeep(r.val, allFuncs, visiting) {
+		for _, acc := range collectDataAccessesDeepPass(a.pass, r.val, allFuncs, visiting) {
 			if seen[acc.instr] {
 				continue
 			}
@@ -693,6 +695,17 @@ func (a *analyzer) checkShareEvent(callFn *ssa.Function, callInstr ssa.Instructi
 	// Refuse any caller write after the share event.
 	for _, acc := range outside {
 		if isWriteAccess(acc) {
+			if os.Getenv("SAFETYLINT_DEBUG") == "4" && a.pass != nil {
+				where := "-"
+				if acc.instr != nil && acc.instr.Pos().IsValid() {
+					where = a.pass.Fset.Position(acc.instr.Pos()).String()
+				}
+				fn := ""
+				if acc.instr != nil && acc.instr.Parent() != nil {
+					fn = acc.instr.Parent().Name()
+				}
+				fmt.Fprintf(os.Stderr, "shareWrite arg=%v (%s) at %s fn=%s instr=%v\n", arg, arg.Type(), where, fn, acc.instr)
+			}
 			a.reportAt(reported, pos, "shared memory from Fact-bearing call written after share (callee may retain it concurrently)")
 			return
 		}

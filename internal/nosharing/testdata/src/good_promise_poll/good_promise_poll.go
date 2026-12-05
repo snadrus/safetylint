@@ -15,7 +15,7 @@ type task struct {
 	tf promiselib.Promise[func(int) bool]
 }
 
-func New(ctx context.Context, db *sql.DB) *task { // want New:"mayShareParams param0:read param1:read"
+func New(ctx context.Context, db *sql.DB) *task { // want New:"mayShareParams param0:read param1:read" New:"writesParams none"
 	t := &task{db: db}
 	go t.poll(ctx)
 	return t
@@ -32,7 +32,7 @@ func (t *task) poll(ctx context.Context) {
 	}
 }
 
-func Run(ctx context.Context, db *sql.DB) { // want Run:"mayShareParams param0:read param1:read"
+func Run(ctx context.Context, db *sql.DB) { // want Run:"mayShareParams param0:read param1:read" Run:"writesParams none"
 	t := New(ctx, db)
 	t.tf.Set(func(int) bool { return true })
 }

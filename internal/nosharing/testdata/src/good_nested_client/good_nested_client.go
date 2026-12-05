@@ -5,7 +5,7 @@ type Client struct { // want Client:"concurrentSafe"
 	hits int
 }
 
-func (c *Client) Ping() {
+func (c *Client) Ping() { // want Ping:"writesParams none"
 	_ = c
 }
 
@@ -14,7 +14,7 @@ type Outer struct {
 	Cli  *Client
 }
 
-func Start(o *Outer) { // want Start:"mayShareParams param0:read"
+func Start(o *Outer) { // want Start:"mayShareParams param0:read" Start:"writesParams none"
 	go func() {
 		_ = o.Name
 		o.Cli.Ping()

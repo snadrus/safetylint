@@ -6,7 +6,7 @@ func run(ctx context.Context) {
 	<-ctx.Done()
 }
 
-func Start(ctx context.Context) { // want Start:"mayShareParams param0:read"
+func Start(ctx context.Context) { // want Start:"mayShareParams param0:read" Start:"writesParams none"
 	go run(ctx)
 }
 

@@ -225,9 +225,10 @@ func (a *analyzer) run() {
 		a.exportHotGlobals()
 		a.exportConcurrentSafeFacts()
 		// WritesParams lets importers classify calls to this package's
-		// bodyless-at-their-analysis-time functions precisely; partial
-		// writers only (fr32.Pad-style src/dest helpers) — the pessimistic
-		// caller default already covers full writers.
+		// bodyless-at-their-analysis-time functions precisely. Partial
+		// writers (fr32.Pad-style src/dest helpers) and pure readers are
+		// exported; a function that writes every pointer parameter stays
+		// unpublished so the caller default remains pessimistic.
 		a.exportParamWriteFacts(true)
 	}
 	a.checkSafeInterfaceConversions(reported)

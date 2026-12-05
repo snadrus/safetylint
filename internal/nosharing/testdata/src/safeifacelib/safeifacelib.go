@@ -28,7 +28,7 @@ func (s *SafeStore) Put(k string, v int) {
 	s.m[k] = v
 }
 
-func (s *SafeStore) Get(k string) int {
+func (s *SafeStore) Get(k string) int { // want Get:"writesParams none"
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.m[k]

@@ -14,7 +14,7 @@ type bw struct {
 	done chan error
 }
 
-func New(dest io.Writer) *bw { // want New:"mayShareParams param0:read"
+func New(dest io.Writer) *bw { // want New:"mayShareParams param0:read" New:"writesParams none"
 	w := &bw{dest: dest, ch: make(chan []byte, 4), done: make(chan error, 1)}
 	go w.worker()
 	return w
@@ -31,7 +31,7 @@ func (w *bw) worker() {
 	w.done <- err
 }
 
-func (w *bw) Write(p []byte) (int, error) {
+func (w *bw) Write(p []byte) (int, error) { // want Write:"writesParams none"
 	b := make([]byte, len(p))
 	copy(b, p)
 	select {
