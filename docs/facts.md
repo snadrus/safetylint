@@ -56,7 +56,11 @@ that `Wait` is ordered with the goroutine's access before `Done`. A
 **`sync.Once`.** The return of the function passed to `Do` happens before
 any later `Do` returns. `Do` runs that function once, so a `go` inside it
 starts once. `Once` does not join that goroutine, and it does not order
-the goroutine's later writes with anyone else.
+the goroutine's later writes with anyone else. It does order every access
+of a variable when each of those accesses is inside that `Do`'s callback
+or after a call to that same `Do` that dominates the access. The `Once`
+may be a different variable from the one it orders. An access that skips
+`Do` is not ordered.
 
 **Channels.** A send happens before the corresponding receive completes.
 The close of a channel happens before a receive that observes the close.
