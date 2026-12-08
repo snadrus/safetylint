@@ -385,7 +385,8 @@ func (a *analyzer) checkGoCallee(g *ssa.Go, spawner, callee *ssa.Function, globa
 		if writtenInGoro || writtenAfter {
 			// Atomics-only first on this root alone (denylist Filter): peer
 			// unions must not demand a mutex for pure atomic.Pointer cells.
-			if atomicsOnlyAccesses(collectDataAccessesDeep(root.val, allFuncs, map[ssa.Value]bool{})) {
+			accs := appendConflictingEscapes(root.val, collectDataAccessesDeep(root.val, allFuncs, map[ssa.Value]bool{}), allFuncs, reachable)
+			if atomicsOnlyAccesses(accs) {
 				a.markProved(seen, root.val, roots, spawner, g, allFuncs)
 				continue
 			}

@@ -330,6 +330,9 @@ func objectGuardedRootsAfter(pass *analysis.Pass, roots []sharedRoot, funcs map[
 		rootVisiting := map[ssa.Value]bool{}
 		rAcc := filterFrozenReads(root.val, collectDataAccessesDeepPass(pass, root.val, funcs, rootVisiting), funcs)
 		rAcc = dropConcurrentSafeFieldAccessesAt(pass, rAcc, spawner, g)
+		if goro := goReachable(g); len(goro) > 0 {
+			rAcc = appendConflictingEscapes(root.val, rAcc, funcs, goro)
+		}
 		perRoot[root.val] = rAcc
 		for _, acc := range rAcc {
 			if seenAcc[acc.instr] {
@@ -456,7 +459,12 @@ func objectGuardedRootsAfter(pass *analysis.Pass, roots []sharedRoot, funcs map[
 		if fieldMutexGuards(r, rAcc, funcs) {
 			continue
 		}
-		if !blockPartition && (stridePartitionOK(r, rAcc) || partitionExtraOK(r, rAcc)) {
+		// rAcc is only this root's names. The parent can read the same
+		// slice through the alloc while the worker writes it through a
+		// free var. Partition on the subset accepts that read. Use every
+		// concurrent access of this object.
+		same := sameObjectAccesses(r, accesses, spawner)
+		if !blockPartition && (stridePartitionOK(r, same) || partitionExtraOK(r, same)) {
 			continue
 		}
 		if leaseExclusiveOKAt(r, rAcc, funcs, spawner, g) {
@@ -730,6 +738,72 @@ func isAtomicValueType(t types.Type) bool {
 
 func partitionExtraOK(root ssa.Value, accesses []dataAccess) bool {
 	return rangePartitionOK(root, accesses) || affineRangePartitionOK(root, accesses)
+}
+
+// sameObjectAccesses keeps concurrent accesses of root, including the
+// spawner's uses of the alloc a closure free var is bound to. A partition
+// of the free var alone does not see the parent read of that alloc.
+func sameObjectAccesses(root ssa.Value, accesses []dataAccess, spawner *ssa.Function) []dataAccess {
+	cells := map[ssa.Value]bool{}
+	add := func(v ssa.Value) {
+		if v == nil {
+			return
+		}
+		cells[v] = true
+		if o := stripToObject(v); o != nil {
+			cells[o] = true
+		}
+	}
+	add(root)
+	for _, c := range closureBindingCells(spawner, root) {
+		add(c)
+	}
+	var out []dataAccess
+	for _, acc := range accesses {
+		if accessHitsCells(acc, cells) {
+			out = append(out, acc)
+		}
+	}
+	return out
+}
+
+func accessHitsCells(acc dataAccess, cells map[ssa.Value]bool) bool {
+	cur := acc.addr
+	if cur == nil {
+		if st, ok := acc.instr.(*ssa.Store); ok {
+			cur = st.Addr
+		}
+	}
+	seen := map[ssa.Value]bool{}
+	for cur != nil && !seen[cur] {
+		seen[cur] = true
+		if cells[cur] || cells[stripToObject(cur)] {
+			return true
+		}
+		switch x := cur.(type) {
+		case *ssa.IndexAddr:
+			cur = x.X
+		case *ssa.Index:
+			cur = x.X
+		case *ssa.Slice:
+			cur = x.X
+		case *ssa.Lookup:
+			cur = x.X
+		case *ssa.FieldAddr:
+			cur = x.X
+		case *ssa.Field:
+			cur = x.X
+		case *ssa.UnOp:
+			cur = x.X
+		case *ssa.ChangeType:
+			cur = x.X
+		case *ssa.Convert:
+			cur = x.X
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // publicationBlocksPartition reports that the spawner publishes a slice

@@ -211,6 +211,20 @@ func TestNosharing(t *testing.T) {
 		"bad_cancel_relock_write",
 		"bad_watcher_method",
 		"good_watcher_method",
+		"bad_affine_read",
+		"bad_loop_revisit",
+		"bad_export_method",
+		"bad_export_read",
+		"bad_export_wrap",
+		"bad_export_val",
+		"bad_select_send",
+		"bad_chan_helper",
+		"bad_inner_map",
+		"bad_inner_comma",
+		"bad_map_slice",
+		"bad_field_inner",
+		"bad_range_inner",
+		"bad_export_func",
 	)
 }
 

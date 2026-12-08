@@ -92,12 +92,20 @@ These main fixtures are still reported, so they are not in `TestNosharing`:
 
 - `good_frozen_field`, `good_iface_arg`, `good_start_gate`
 
-Real races the checker reports: a parent element store or a return of the
-slice before `Wait` (`bad_affine_pad`, `bad_affine_nowait`), a map field
-written by one goroutine and read by another (`bad_once_goro_handler`),
-a func field written through the pointer `start` returned
-(`bad_nested_promise`), and a plain field incremented on an object the
-spawner returns (`bad_escape_reg`).
+Real races the checker reports: a parent element store, a parent element
+read, or a return of the slice before `Wait` (`bad_affine_pad`,
+`bad_affine_read`, `bad_affine_nowait`), a map field written by one
+goroutine and read by another (`bad_once_goro_handler`), a func field
+written through the pointer `start` returned (`bad_nested_promise`), a
+plain field incremented on an object the spawner returns
+(`bad_escape_reg`), an exported method or function that touches a field
+a returned object's goroutine also uses (`bad_export_method`,
+`bad_export_read`, `bad_export_wrap`, `bad_export_func`,
+`bad_export_val`), and a nested map or a slice stored in a map updated
+from two goroutines (`bad_inner_map`, `bad_inner_comma`, `bad_map_slice`,
+`bad_field_inner`, `bad_range_inner`). A value-receiver method that
+updates a map or slice inside the copied struct is a writer of that
+parameter; the fact is left unpublished so callers stay pessimistic.
 
 `bad_cancel_unlock` and `bad_cancel_relock_write` hold the mutex across
 the write. `bad_watcher_method` reads `n` only after a receive on a

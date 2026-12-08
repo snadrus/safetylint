@@ -657,6 +657,10 @@ func derivesFrom(instr ssa.Instruction, set map[ssa.Value]bool) bool {
 		return set[in.X]
 	case *ssa.Index:
 		return set[in.X]
+	case *ssa.Lookup:
+		// m[k][j] = v updates the inner map, which is still m's memory.
+		// A pointer, chan, or interface element is a different object.
+		return lookupStaysWithCollection(in) && set[in.X]
 	case *ssa.ChangeType, *ssa.Convert, *ssa.MakeInterface, *ssa.TypeAssert:
 		for _, op := range instr.Operands(nil) {
 			if op != nil && *op != nil && set[*op] {
@@ -710,6 +714,8 @@ func derivesFromOwn(instr ssa.Instruction, set map[ssa.Value]bool) bool {
 		return set[in.X]
 	case *ssa.Index:
 		return set[in.X]
+	case *ssa.Lookup:
+		return lookupStaysWithCollection(in) && set[in.X]
 	case *ssa.UnOp:
 		if in.Op != token.MUL {
 			return set[in.X]
@@ -732,6 +738,32 @@ func derivesFromOwn(instr ssa.Instruction, set map[ssa.Value]bool) bool {
 		}
 	case *ssa.Extract:
 		return set[in.Tuple]
+	}
+	return false
+}
+
+// lookupStaysWithCollection reports that a map lookup's result is still
+// the map's memory: an inner map, or a slice whose backing array the map
+// holds. Comma-ok lookups yield (value, ok); only the value is tested.
+// Pointer, channel, and interface elements are different objects.
+func lookupStaysWithCollection(in *ssa.Lookup) bool {
+	if in == nil {
+		return false
+	}
+	t := in.Type()
+	if in.CommaOk {
+		tup, ok := t.(*types.Tuple)
+		if !ok || tup.Len() == 0 {
+			return false
+		}
+		t = tup.At(0).Type()
+	}
+	if t == nil {
+		return false
+	}
+	switch t.Underlying().(type) {
+	case *types.Map, *types.Slice:
+		return true
 	}
 	return false
 }

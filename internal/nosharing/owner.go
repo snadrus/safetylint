@@ -407,6 +407,220 @@ func writesExportedField(accesses []dataAccess) bool {
 	return false
 }
 
+// appendConflictingEscapes adds accesses from exported functions that
+// another package can call on root, when root leaves this package and
+// those functions touch a location this goroutine also writes or reads.
+// The package may never call the function. The pointer is still reachable,
+// so the call can race with the goroutine.
+func appendConflictingEscapes(root ssa.Value, accesses []dataAccess, funcs, goro map[*ssa.Function]bool) []dataAccess {
+	al := escapeAlloc(root, funcs)
+	if al == nil || !allocEscapesPackage(al, funcs) {
+		return accesses
+	}
+	var goroAcc []dataAccess
+	for _, acc := range accesses {
+		fn := acc.instr.Parent()
+		if fn != nil && goro[fn] {
+			goroAcc = append(goroAcc, acc)
+		}
+	}
+	if len(goroAcc) == 0 {
+		return accesses
+	}
+	seen := map[ssa.Instruction]bool{}
+	for _, acc := range accesses {
+		seen[acc.instr] = true
+	}
+	for fn := range funcs {
+		if fn == nil || fn.Object() == nil || !fn.Object().Exported() {
+			continue
+		}
+		if fn.Pkg != nil && al.Parent() != nil && fn.Pkg != al.Parent().Pkg {
+			continue
+		}
+		var params []*ssa.Parameter
+		for _, p := range exportedRecvParams(fn) {
+			match, _ := receiverMatchesAlloc(p, al)
+			if !match {
+				continue
+			}
+			params = append(params, p)
+		}
+		for _, p := range params {
+			deep := collectDataAccessesDeep(p, reachableFuncs(fn, fn.Pkg), map[ssa.Value]bool{})
+			for _, acc := range deep {
+				if acc.instr == nil || seen[acc.instr] {
+					continue
+				}
+				if goro[acc.instr.Parent()] {
+					continue
+				}
+				if acc.addr != nil && (isChanType(acc.addr.Type()) || isChanType(pointeeType(acc.addr.Type()))) {
+					continue
+				}
+				if !accessConflicts(root, acc, goroAcc) {
+					continue
+				}
+				seen[acc.instr] = true
+				accesses = append(accesses, acc)
+			}
+		}
+	}
+	return accesses
+}
+
+func escapeAlloc(root ssa.Value, funcs map[*ssa.Function]bool) *ssa.Alloc {
+	if al, ok := canonicalOwnedCell(root).(*ssa.Alloc); ok && al != nil {
+		return al
+	}
+	if p, ok := stripToObject(root).(*ssa.Parameter); ok {
+		return soleCallerAlloc(p, funcs)
+	}
+	return nil
+}
+
+// allocEscapesPackage reports that code outside this package can obtain
+// the pointer: an exported function returns it, an exported caller returns
+// the constructor's result, or it is stored in an exported global.
+func allocEscapesPackage(al *ssa.Alloc, funcs map[*ssa.Function]bool) bool {
+	if al == nil || al.Parent() == nil {
+		return false
+	}
+	fn := al.Parent()
+	if fn.Object() != nil && fn.Object().Exported() && allocReturned(al) {
+		return true
+	}
+	if storedInExportedGlobal(al) {
+		return true
+	}
+	if !allocReturned(al) {
+		return false
+	}
+	for _, alias := range returnValueAliases(al, funcs) {
+		call, ok := alias.(*ssa.Call)
+		if !ok || call.Parent() == nil || call.Parent().Object() == nil {
+			continue
+		}
+		if call.Parent().Object().Exported() && valueReturned(call.Parent(), call) {
+			return true
+		}
+	}
+	return false
+}
+
+func storedInExportedGlobal(al *ssa.Alloc) bool {
+	if al == nil || al.Parent() == nil {
+		return false
+	}
+	derived := deriveAddrs(al, map[*ssa.Function]bool{al.Parent(): true})
+	for v := range derived {
+		refs := v.Referrers()
+		if refs == nil {
+			continue
+		}
+		for _, ref := range *refs {
+			st, ok := ref.(*ssa.Store)
+			if !ok || st.Val != v {
+				continue
+			}
+			gl, ok := stripToObject(st.Addr).(*ssa.Global)
+			if !ok || gl.Object() == nil || !gl.Object().Exported() {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func valueReturned(fn *ssa.Function, v ssa.Value) bool {
+	if fn == nil || v == nil {
+		return false
+	}
+	for _, b := range fn.Blocks {
+		for _, instr := range b.Instrs {
+			ret, ok := instr.(*ssa.Return)
+			if !ok {
+				continue
+			}
+			for _, r := range ret.Results {
+				if r == v || stripToObject(r) == v {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func exportedRecvParams(fn *ssa.Function) []*ssa.Parameter {
+	if fn == nil || fn.Signature == nil {
+		return nil
+	}
+	if fn.Signature.Recv() != nil {
+		if len(fn.Params) == 0 {
+			return nil
+		}
+		return fn.Params[:1]
+	}
+	return fn.Params
+}
+
+// receiverMatchesAlloc reports that p is the pointer this alloc publishes,
+// or a value receiver of that pointer's element. A value-receiver call
+// copies the struct, so a field read in the method is a read of the
+// shared object. valueRecv distinguishes that signature.
+func receiverMatchesAlloc(p *ssa.Parameter, al *ssa.Alloc) (match, valueRecv bool) {
+	if p == nil || al == nil {
+		return false, false
+	}
+	if types.Identical(p.Type(), al.Type()) {
+		return true, false
+	}
+	ptr, ok := al.Type().Underlying().(*types.Pointer)
+	if !ok {
+		return false, false
+	}
+	if types.Identical(p.Type(), ptr.Elem()) {
+		return true, true
+	}
+	return false, false
+}
+
+func accessConflicts(root ssa.Value, api dataAccess, goro []dataAccess) bool {
+	af := accessFieldIndex(root, api)
+	for _, gacc := range goro {
+		if !api.write && !gacc.write {
+			continue
+		}
+		gf := accessFieldIndex(root, gacc)
+		if af >= 0 && gf >= 0 && af != gf {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func goReachable(g *ssa.Go) map[*ssa.Function]bool {
+	if g == nil || g.Common() == nil {
+		return nil
+	}
+	c := g.Common()
+	var cal *ssa.Function
+	if !c.IsInvoke() {
+		if mc, ok := c.Value.(*ssa.MakeClosure); ok {
+			cal, _ = mc.Fn.(*ssa.Function)
+		} else {
+			cal = c.StaticCallee()
+		}
+	}
+	if cal == nil {
+		return nil
+	}
+	return reachableFuncs(cal, cal.Pkg)
+}
+
 // canonicalOwnedCell resolves root to its Alloc cell (FreeVars via their
 // unique closure binding).
 func canonicalOwnedCell(root ssa.Value) ssa.Value {

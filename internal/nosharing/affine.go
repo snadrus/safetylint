@@ -22,8 +22,15 @@ func affineRangePartitionOK(root ssa.Value, accesses []dataAccess) bool {
 		if isSliceHeaderStore(acc) {
 			return false
 		}
+		// A header load only builds an index. Any other read can overlap a
+		// writer's tile: the parent reading dst[0] while workers store
+		// disjoint ranges is still a race. Skip the read and the partition
+		// looks like two disjoint writers.
 		if !acc.write {
-			continue
+			if isSliceHeaderLoad(acc) {
+				continue
+			}
+			return false
 		}
 		sl := sliceOfAccess(acc)
 		if sl == nil {
