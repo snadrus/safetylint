@@ -35,22 +35,22 @@ import (
 
 const Doc = `refuse memory shared between goroutines except via frozen channels
 
-The nosharing analyzer proves the absence of data races under a channel-only
-sharing discipline, with proven lock / atomic / partition exceptions:
+The nosharing analyzer proves the absence of data races from the Go memory
+model and the sync library. A passing check is one of those rules, not a
+pattern that merely looks exclusive. docs/facts.md names each rule and the
+checks that are not rules.
 
   - Memory shared with a goroutine via capture, argument, or global must be
-    provably read-only, be *sync.WaitGroup / *sync.Once / *sync.Mutex, be
-    context.Context / *net/http.Server (stdlib concurrent protocols), or pass
-    the guard cascade: tied sync.Mutex field (including Lock/Unlock/RLock/
-    RUnlock methods that always wrap that field); free-standing package
-    Mutex/RWMutex held at every touch; RWMutex Lock writes / Lock|RLock reads;
-    concurrent touches only via sync/atomic; const-index or stride-partitioned
-    slice/array writers; a consistent (possibly non-tied) mutex; per-field
-    mutexes; exclusive channel-token / pool leases; or a curated
-    one-reader/one-writer role contract. ConcurrentSafe types (derived or
-    curated: os.File, http.Client/Server, sql.DB, context, sync.Map, …)
-    may be shared without caller-side synchronization. TryLock/TryRLock
-    only count on proven-true paths.
+    provably read-only, be a sync object (WaitGroup, Once, Mutex, RWMutex),
+    be a standard library type documented as safe for concurrent use, or
+    match a memory-model rule: the same sync.Mutex (Unlock happens-before
+    the next Lock), the same sync.RWMutex (writers take Lock; readers take
+    Lock or RLock), every access to the variable a sync/atomic operation,
+    or distinct slice or array elements named by constant indexes or by a
+    subslice whose low and high are both constants. TryLock and
+    TryRLock count only on the path where the boolean is true. Stride and
+    affine splits, pool leases, role tables, and single-owner goroutines
+    do not accept a race.
   - Values may transfer between goroutines through channels. If a sent value
     contains pointers, those pointees are frozen after send: no further writes
     through the sender's or receiver's view of that memory are allowed.
@@ -353,21 +353,10 @@ func (a *analyzer) checkGoCallee(g *ssa.Go, spawner, callee *ssa.Function, globa
 
 		writtenInGoro := a.writtenIn(root.val, reachable, true)
 		writtenAfter := isWrittenAfterGo(root.val, spawner, g, a.funcs, reachable)
-		// Struct/array value snapshots captured into a goroutine and only
-		// read there: ignore spawner reassignment of the capture cell
-		// (loop-local map lookups under a lock, Go 1.22+ per-iteration vars).
-		if writtenAfter && !writtenInGoro && valueSnapshotReadOnly(root.val, spawner, g) {
-			writtenAfter = false
-		}
-		// Per-iteration loop-local Alloc: the go captures this iteration's
-		// cell; post-go whole-cell stores are the next iteration's instance.
+		// Go 1.22+: a variable declared in the loop is a different
+		// variable on each iteration. The closure captures that one.
 		if loopLocalCellOK(root.val, spawner, g) {
 			writtenAfter = false
-		}
-		// A read after <-ch does not run when nothing in the package sends
-		// on ch. The goroutine then does not touch root.
-		if goroutineAccessesAreDead(root.val, reachable, allFuncs) {
-			continue
 		}
 		// WaitGroup fan-out/join: exclusive ownership of result locals after Wait
 		// (also read-only captures while workers run). Only this root's cell —
@@ -457,28 +446,11 @@ func (r sharedRoot) describe() string {
 	return r.val.String()
 }
 
-// mainLineProofsOK is the guard cascade landed on main: cancel-unlock,
-// buffer and stack checkout, Once-wrapped single owner, websocket pairs,
-// and spawn-scoped own-field guards.
+// mainLineProofsOK used to accept cancel-unlock shapes, stack-pool
+// checkout, Once-wrapped ownership, and the websocket one-reader
+// contract. None of those is a memory-model rule. docs/facts.md.
 func (a *analyzer) mainLineProofsOK(root ssa.Value, peers []sharedRoot, spawner, callee *ssa.Function, g *ssa.Go, reachable, allFuncs map[*ssa.Function]bool) bool {
-	ctor := allocParentOf(root, spawner, g)
-	preShare := a.funcsHappensBeforeGo(spawner, g)
-	// bufferPoolCheckoutOK and objectGuardedOwnRootsAfter are not used here:
-	// they accept bad_lease_after, io.ReadFull races, and ConcurrentSafe
-	// field rebinds. Range and affine partitions run on this branch's
-	// access lists inside the guard cascade instead.
-	switch {
-	case cancelUnlockerOK(root, callee):
-		return true
-	case lockedStackCheckoutOK(root, spawner, g, reachable):
-		return true
-	case singleGoroOwnOK(root, spawner, g, reachable, allFuncs, ctor, preShare):
-		return true
-	case websocketPairOK(peers, spawner, g, reachable):
-		return true
-	default:
-		return false
-	}
+	return false
 }
 
 func staticCallee(c *ssa.CallCommon) *ssa.Function {

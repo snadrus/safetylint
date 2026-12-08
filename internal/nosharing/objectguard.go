@@ -179,7 +179,7 @@ func concurrentSafeFieldAccess(pass *analysis.Pass, acc dataAccess) bool {
 // safe by the north-star cascade:
 //
 //	tied Mutex → free-standing pkg Mutex → RWMutex discipline → atomics-only
-//	→ const-index partitioned writers
+//	→ constant indexes or constant-bounded subslices
 func objectGuarded(root ssa.Value, funcs map[*ssa.Function]bool) bool {
 	if root == nil {
 		return true
@@ -206,7 +206,11 @@ func accessesGuarded(root ssa.Value, accesses []dataAccess, funcs map[*ssa.Funct
 	if atomicsOnlyAccesses(accesses) {
 		return true
 	}
-	if constIndexPartitionOK(root, accesses) || partitionExtraOK(root, accesses) {
+	// Distinct array and slice elements are distinct variables. A
+	// constant index, or a subslice whose low and high are both
+	// constants, names those elements. A reslice's low bound is added.
+	// Loop-carried strides are not constants.
+	if constIndexPartitionOK(root, accesses) || rangePartitionOK(root, accesses) {
 		return true
 	}
 	if consistentMutexGuards(accesses, funcs) {
@@ -215,18 +219,9 @@ func accessesGuarded(root ssa.Value, accesses []dataAccess, funcs map[*ssa.Funct
 	if fieldMutexGuards(root, accesses, funcs) {
 		return true
 	}
-	if stridePartitionOK(root, accesses) {
-		return true
-	}
-	if leaseExclusiveOK(root, accesses, funcs) {
-		return true
-	}
-	if rolePartitionOK(root, accesses, funcs) {
-		return true
-	}
-	if singleOwnerGoroutineOK(root, accesses, funcs) {
-		return true
-	}
+	// Stride and affine splits, pool leases, role tables, and "one
+	// goroutine in this package" are not memory-model rules. They are
+	// listed in docs/facts.md and must not accept a race.
 	return false
 }
 
@@ -392,32 +387,15 @@ func objectGuardedRootsAfter(pass *analysis.Pass, roots []sharedRoot, funcs map[
 	if freeStandingMutexGuards(accesses, funcs, true) {
 		return true
 	}
-	// Partition must stay collective so sibling closure FreeVars of one buffer
-	// are checked for disjoint indexes together.
-	if !blockPartition && len(dataRoots) > 0 && (constIndexPartitionOK(dataRoots[0], accesses) || partitionExtraOK(dataRoots[0], accesses)) {
+	// Distinct elements only, and only when every bound is a constant.
+	// Approximate loop bounds are not a fact.
+	if !blockPartition && len(dataRoots) > 0 && (constIndexPartitionOK(dataRoots[0], accesses) || rangePartitionOK(dataRoots[0], accesses)) {
 		return true
 	}
 	if consistentMutexGuards(accesses, funcs) {
 		return true
 	}
 	if len(dataRoots) > 0 && fieldMutexGuards(dataRoots[0], accesses, funcs) {
-		return true
-	}
-	if !blockPartition && len(dataRoots) > 0 && stridePartitionOK(dataRoots[0], accesses) {
-		return true
-	}
-	if len(dataRoots) > 0 && leaseExclusiveOKAt(dataRoots[0], accesses, funcs, spawner, g) {
-		return true
-	}
-	if len(dataRoots) > 0 && rolePartitionOKAt(dataRoots[0], accesses, funcs, g) {
-		return true
-	}
-	// Single-owner runs on the same-object union only: per-root access
-	// lists hide sibling goroutines touching the same memory.
-	if len(dataRoots) > 0 && singleOwnerGoroutineOK(dataRoots[0], accesses, funcs) {
-		return true
-	}
-	if len(dataRoots) > 0 && fieldSingleOwnerOK(dataRoots[0], accesses, funcs) {
 		return true
 	}
 
@@ -463,28 +441,6 @@ func objectGuardedRootsAfter(pass *analysis.Pass, roots []sharedRoot, funcs map[
 			continue
 		}
 		if fieldMutexGuards(r, accesses, funcs) {
-			continue
-		}
-		// rAcc is only this root's names. The parent can read the same
-		// slice through the alloc while the worker writes it through a
-		// free var. Partition on the subset accepts that read. Use every
-		// concurrent access of this object.
-		same := sameObjectAccesses(r, accesses, spawner)
-		if !blockPartition && (stridePartitionOK(r, same) || partitionExtraOK(r, same)) {
-			continue
-		}
-		if leaseExclusiveOKAt(r, rAcc, funcs, spawner, g) {
-			continue
-		}
-		if rolePartitionOKAt(r, rAcc, funcs, g) {
-			continue
-		}
-		// Ownership over the union (not rAcc): sibling closures' accesses
-		// must be visible or two event loops would each look like one owner.
-		if singleOwnerGoroutineOK(r, accesses, funcs) {
-			continue
-		}
-		if fieldSingleOwnerOK(r, accesses, funcs) {
 			continue
 		}
 		if os.Getenv("SAFETYLINT_DEBUG") == "2" && pass != nil {
@@ -628,10 +584,10 @@ func rwMutexGuards(root ssa.Value, accesses []dataAccess, funcs map[*ssa.Functio
 	return freeStandingMutexGuards(accesses, funcs, true)
 }
 
-// atomicsOnlyAccesses reports whether concurrent mutation of the object is
-// only via sync/atomic. Plain reads are allowed (e.g. an immutable context
-// field). Construction stores of share-safe values (context.Context) are
-// allowed; any other plain write fails the proof.
+// atomicsOnlyAccesses reports that every concurrent access is a sync/atomic
+// operation on that variable. A plain read does not synchronize with an
+// atomic write. Construction stores of a share-safe value are the publish
+// that happens-before the atomic uses, and are not themselves a race.
 func atomicsOnlyAccesses(accesses []dataAccess) bool {
 	if len(accesses) == 0 {
 		return false
@@ -643,7 +599,10 @@ func atomicsOnlyAccesses(accesses []dataAccess) bool {
 			continue
 		}
 		if !acc.write {
-			continue // plain read of a non-atomic field
+			// A non-atomic read does not synchronize with an atomic
+			// write of the same variable. Reads of a field that is
+			// never written are removed before this check.
+			return false
 		}
 		if isShareSafeFieldStore(acc) || isObjectInitStore(acc) {
 			continue

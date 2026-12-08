@@ -7,7 +7,7 @@ import (
 )
 
 func ErrorAfter(err error) { // want ErrorAfter:"mayShareParams param0:write"
-	go func() {
+	go func() { // want `shared memory .* written without channel transfer`
 		_ = err.Error()
 		_ = errors.Is(err, io.EOF)
 	}()

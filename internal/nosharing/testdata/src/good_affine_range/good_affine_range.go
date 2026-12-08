@@ -13,7 +13,7 @@ func Run() {
 		start := w * c
 		end := min((w+1)*c, n)
 		wg.Add(1)
-		go func(start, end int) {
+		go func(start, end int) { // want `shared memory .* written without channel transfer`
 			defer wg.Done()
 			for i := start; i < end; i++ {
 				s := dst[i*K : (i+1)*K]

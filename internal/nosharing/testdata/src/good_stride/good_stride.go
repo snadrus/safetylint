@@ -6,7 +6,7 @@ func Run(n int) {
 	for w := 0; w < 4; w++ {
 		start := w * k
 		end := min((w+1)*k, n)
-		go func(start, end int) {
+		go func(start, end int) { // want `shared memory .* written without channel transfer`
 			for i := start; i < end; i++ {
 				buf[i] = i
 			}
@@ -20,7 +20,7 @@ func RangePad(n int) {
 	for w := range 4 {
 		start := w * k
 		end := min((w+1)*k, n)
-		go func(start, end int) {
+		go func(start, end int) { // want `shared memory .* written without channel transfer`
 			for i := start; i < end; i++ {
 				out := buf[i*2 : (i+1)*2]
 				out[0] = 1

@@ -2,9 +2,9 @@ package good_ctor_freeze
 
 import "sync"
 
-// Constructor-freeze: New fills the engine's fields, then calls a helper
-// that spawns the loop goroutine. The writes happen-before the call and
-// therefore before the spawn inside it.
+// New fills the engine, then calls a helper that spawns the loop.
+// Writes in the caller are not program order at the go inside the
+// helper, so the go is reported. done is still taken under mu.
 type engine struct {
 	names map[string]int
 	order []string
@@ -27,7 +27,7 @@ func New(names []string) *engine { // want New:"writesParams none"
 }
 
 func (e *engine) start() {
-	go func() {
+	go func() { // want `shared memory .* written without channel transfer`
 		for _, n := range e.order {
 			_ = e.names[n]
 			e.mu.Lock()

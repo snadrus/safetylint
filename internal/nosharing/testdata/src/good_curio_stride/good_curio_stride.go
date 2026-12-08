@@ -16,7 +16,7 @@ func Run(n int) {
 		start := w * chunkPerWorker
 		end := min((w+1)*chunkPerWorker, n)
 		wg.Add(1)
-		go func(start, end int) {
+		go func(start, end int) { // want `shared memory .* written without channel transfer`
 			defer wg.Done()
 			for i := start; i < end; i++ {
 				in := unpadded[i*127 : (i+1)*127]

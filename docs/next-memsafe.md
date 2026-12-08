@@ -1,10 +1,15 @@
-# Next memsafe proofs
+# Open sites, not the next accepts
 
-The annotated Curio snapshot still reports 14 diagnostics after caller-held
-locks, disjoint fields, and one-caller aliases. One of those sites is a real
-data race in Curio (`PeerHTTP.onConnect`, and the same hole in
-`pipetest.PipeNode`) and is fixed in Curio, not by weakening the checker.
-The other sites are proof gaps. None of them should be cleared with a
+A passing check has to be a rule in `docs/facts.md`: the memory model, or
+a documented rule of the standard library. The shapes below are still open
+in the annotated Curio snapshot. They become accepts only when restated as
+one of those rules, with the mutex variable, the constant indexes, or the
+happens-before edge named. A shape that cannot be stated that way stays a
+concern.
+
+One of the original sites is a real data race in Curio (`PeerHTTP.onConnect`,
+and the same hole in `pipetest.PipeNode`) and is fixed in Curio, not by
+weakening the checker. None of these sites should be cleared with a
 Curio-specific special case.
 
 ## Per-field single owner

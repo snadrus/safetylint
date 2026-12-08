@@ -5,12 +5,12 @@ func Run() {
 	tokens <- 0
 	tokens <- 1
 	buf := make([]int, 2)
-	go func() {
+	go func() { // want `shared memory .* written without channel transfer`
 		idx := <-tokens
 		buf[idx]++
 		tokens <- idx
 	}()
-	go func() {
+	go func() { // want `shared memory .* written without channel transfer`
 		idx := <-tokens
 		buf[idx]++
 		tokens <- idx

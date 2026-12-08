@@ -7,11 +7,9 @@ import (
 	"padlib"
 )
 
-// Curio treed_build worker shape: buffers pop from a mutex-guarded pool,
-// the parent fills the leased buffer before spawning (ReadFull + header
-// trim), the worker pads into a fresh buffer and rebinds the header, hashes
-// in a same-package helper, persists via WriteAt (payload read), copies the
-// apex into a stride slot, and returns the buffer under the same mutex.
+// Buffers pop from a mutex-guarded pool, the parent fills the leased
+// buffer, and the worker returns it under the same mutex. A pool lease
+// is not a happens-before edge, so the go is reported.
 func hashChunk(data [][]byte) {
 	l1 := len(data[0]) / 64
 	for i := 0; i < l1; i++ {
@@ -57,7 +55,7 @@ func Build(r io.Reader, out io.WriterAt, unpadded bool, n int) error { // want B
 		}
 
 		wg.Add(1)
-		go func(startOffset int) {
+		go func(startOffset int) { // want `shared memory .* written without channel transfer`
 			defer wg.Done()
 
 			if unpadded {

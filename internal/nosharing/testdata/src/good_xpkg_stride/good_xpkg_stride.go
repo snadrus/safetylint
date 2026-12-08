@@ -6,9 +6,8 @@ import (
 	"padlib"
 )
 
-// Curio index_helpers shape: stride workers call a cross-package (bodyless
-// at analysis time) pad helper whose WritesParams Fact says only the dest
-// slice is written.
+// Stride workers call a cross-package pad helper. The bounds are not
+// constant indexes, so the go is reported.
 func Run(n int) {
 	unpadded := make([]byte, n*127)
 	padded := make([]byte, n*128)
@@ -19,7 +18,7 @@ func Run(n int) {
 		start := w * chunkPerWorker
 		end := min((w+1)*chunkPerWorker, n)
 		wg.Add(1)
-		go func(start, end int) {
+		go func(start, end int) { // want `shared memory .* written without channel transfer`
 			defer wg.Done()
 			for i := start; i < end; i++ {
 				in := unpadded[i*127 : (i+1)*127]

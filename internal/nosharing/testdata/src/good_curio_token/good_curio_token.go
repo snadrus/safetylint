@@ -18,7 +18,7 @@ func (w *Writer) Write() { // want Write:"mayShareParams recv:write"
 	w.n++
 	idx := <-w.throttle
 	copy(w.tbufs[idx][:], w.buf[:])
-	go func() {
+	go func() { // want `shared memory .* written without channel transfer`
 		defer func() { w.throttle <- idx }()
 		w.tbufs[idx][0] = 1
 	}()

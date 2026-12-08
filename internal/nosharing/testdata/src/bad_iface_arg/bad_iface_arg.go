@@ -11,6 +11,7 @@ func poke(t *T) { t.n++ }
 
 func Run() {
 	t := &T{}
-	// Only this goroutine writes n. The unused mutex does not make a race.
-	go poke(t)
+	// Only this goroutine writes n. One goroutine is not a proof, so the
+	// go is reported. The unused mutex does not cover the write.
+	go poke(t) // want `shared memory .* written without channel transfer`
 }

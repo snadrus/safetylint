@@ -36,9 +36,10 @@ func (i *indexLocks) lockWith(ctx context.Context, sector int) {
 	slk.refs++
 	i.lk.Unlock()
 
-	// data and refs are written only while i.lk is held. r and w are
-	// written only while cond.L is held. This program has no data race.
-	go func() {
+	// data and refs are written only while i.lk is held, and r and w only
+	// while cond.L is held. That shape is not itself a happens-before
+	// edge the checker will use, so the go is reported.
+	go func() { // want `shared memory .* written without channel transfer`
 		<-ctx.Done()
 		i.lk.Lock()
 		slk.unlock()

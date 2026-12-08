@@ -28,6 +28,6 @@ func proxyCopy(dst, src *Conn, errc chan<- error) {
 func Run() {
 	a, b := &Conn{}, &Conn{}
 	errc := make(chan error, 2)
-	go proxyCopy(a, b, errc)
-	go proxyCopy(b, a, errc)
+	go proxyCopy(a, b, errc) // want `shared memory .* written without channel transfer`
+	go proxyCopy(b, a, errc) // want `shared memory .* written without channel transfer`
 }

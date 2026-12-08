@@ -1,8 +1,8 @@
 package good_share_replaced
 
-// EnableChangeDetection shape: the param is stored into the root, then the
-// field is definitely replaced with a private copy before the goroutine
-// starts — the callee does not retain the caller's object.
+// The param is stored, then the field is replaced with a private copy
+// before the goroutine starts. Definite replacement of a field is not
+// a memory-model rule the checker uses, so the go is reported.
 type root struct {
 	tree map[string]int
 }
@@ -18,7 +18,7 @@ func clone(m map[string]int) map[string]int {
 func Enable(obj map[string]int) { // want Enable:"writesParams none"
 	r := &root{tree: obj}
 	r.tree = clone(obj)
-	go r.monitor()
+	go r.monitor() // want `shared memory .* written without channel transfer`
 }
 
 func (r *root) monitor() {

@@ -35,7 +35,7 @@ func (i *indexLocks) lockWith(ctx context.Context, sector int) {
 	slk.refs++
 	i.lk.Unlock()
 
-	go func() {
+	go func() { // want `shared memory .* written without channel transfer`
 		<-ctx.Done()
 		i.lk.Lock()
 		slk.unlock()
