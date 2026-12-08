@@ -424,6 +424,22 @@ func (a *analyzer) checkGoCallee(g *ssa.Go, spawner, callee *ssa.Function, globa
 		a.reportAt(reported, g.Pos(), "shared memory %s written without channel transfer and no proven lock/atomic/partition guard (%s)",
 			root.describe(), root.reason)
 	}
+	// *xs[0]++ and atomic.Pointer.Load do not name the alloc they write.
+	// The root list never sees it, so a proof of the slice header would
+	// not be a proof of the int.
+	if !reportedAt(reported, g.Pos()) && indirectPointerRace(spawner, g, reachable, allFuncs) {
+		a.reportAt(reported, g.Pos(), "shared memory loaded pointer written without channel transfer and no proven lock/atomic/partition guard (indirect)")
+	}
+}
+
+func reportedAt(reported map[string]bool, pos token.Pos) bool {
+	prefix := fmt.Sprintf("%d:", pos)
+	for key := range reported {
+		if len(key) >= len(prefix) && key[:len(prefix)] == prefix {
+			return true
+		}
+	}
+	return false
 }
 
 type sharedRoot struct {

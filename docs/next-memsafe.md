@@ -105,7 +105,14 @@ a returned object's goroutine also uses (`bad_export_method`,
 from two goroutines (`bad_inner_map`, `bad_inner_comma`, `bad_map_slice`,
 `bad_field_inner`, `bad_range_inner`). A value-receiver method that
 updates a map or slice inside the copied struct is a writer of that
-parameter; the fact is left unpublished so callers stay pessimistic.
+parameter; the fact is left unpublished so callers stay pessimistic. A
+pointer returned through a chain of wrappers, or stored in a global that
+an exported function returns, is still reachable (`bad_export_twolevel`,
+`bad_export_get`). A write through a pointer loaded from a slice, map,
+struct field, bare cell, or `atomic.Pointer` is a write of the alloc that
+was stored there (`bad_ptr_in_slice`, `bad_ptr_in_field`, `bad_ptr_in_map`,
+`bad_bare_ptr`, `bad_atomic_target`). Sending that pointer on a channel
+does not make a later write by the sender safe (`bad_after_send`).
 
 `bad_cancel_unlock` and `bad_cancel_relock_write` hold the mutex across
 the write. `bad_watcher_method` reads `n` only after a receive on a

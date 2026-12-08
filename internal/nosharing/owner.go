@@ -1,6 +1,7 @@
 package nosharing
 
 import (
+	"go/token"
 	"go/types"
 	"sync"
 
@@ -480,29 +481,142 @@ func escapeAlloc(root ssa.Value, funcs map[*ssa.Function]bool) *ssa.Alloc {
 }
 
 // allocEscapesPackage reports that code outside this package can obtain
-// the pointer: an exported function returns it, an exported caller returns
-// the constructor's result, or it is stored in an exported global.
+// the pointer: an exported function returns it, possibly through a chain
+// of wrappers, or it is stored in a global an exported function hands out.
 func allocEscapesPackage(al *ssa.Alloc, funcs map[*ssa.Function]bool) bool {
 	if al == nil || al.Parent() == nil {
 		return false
 	}
-	fn := al.Parent()
-	if fn.Object() != nil && fn.Object().Exported() && allocReturned(al) {
+	if exportedResultReaches(al, funcs) {
 		return true
 	}
 	if storedInExportedGlobal(al) {
 		return true
 	}
-	if !allocReturned(al) {
+	return unexportedGlobalReturned(al, funcs)
+}
+
+// exportedResultReaches reports an exported function that returns al, or
+// returns the result of a function that does, through any number of wrappers.
+func exportedResultReaches(al *ssa.Alloc, funcs map[*ssa.Function]bool) bool {
+	if al == nil || al.Parent() == nil || !allocReturned(al) {
 		return false
 	}
-	for _, alias := range returnValueAliases(al, funcs) {
-		call, ok := alias.(*ssa.Call)
-		if !ok || call.Parent() == nil || call.Parent().Object() == nil {
+	queue := []*ssa.Function{al.Parent()}
+	seen := map[*ssa.Function]bool{al.Parent(): true}
+	for len(queue) > 0 {
+		fn := queue[0]
+		queue = queue[1:]
+		if fn != nil && fn.Object() != nil && fn.Object().Exported() {
+			return true
+		}
+		for caller := range funcs {
+			if caller == nil || seen[caller] {
+				continue
+			}
+			if returnsStaticCall(caller, fn) {
+				seen[caller] = true
+				queue = append(queue, caller)
+			}
+		}
+	}
+	return false
+}
+
+func returnsStaticCall(caller, callee *ssa.Function) bool {
+	if caller == nil || callee == nil {
+		return false
+	}
+	for _, b := range caller.Blocks {
+		for _, instr := range b.Instrs {
+			ret, ok := instr.(*ssa.Return)
+			if !ok {
+				continue
+			}
+			for _, r := range ret.Results {
+				call, ok := r.(*ssa.Call)
+				if !ok || call.Common() == nil {
+					continue
+				}
+				cal := call.Common().StaticCallee()
+				if cal == callee || (cal != nil && cal.Origin() == callee) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// unexportedGlobalReturned reports a store of al into a global that an
+// exported function returns. init may publish the pointer before it starts
+// the goroutine; Get still hands the pointer to other packages.
+func unexportedGlobalReturned(al *ssa.Alloc, funcs map[*ssa.Function]bool) bool {
+	globs := globalsHolding(al, funcs)
+	if len(globs) == 0 {
+		return false
+	}
+	for fn := range funcs {
+		if fn == nil || fn.Object() == nil || !fn.Object().Exported() {
 			continue
 		}
-		if call.Parent().Object().Exported() && valueReturned(call.Parent(), call) {
+		if returnsGlobal(fn, globs) {
 			return true
+		}
+	}
+	return false
+}
+
+func globalsHolding(al *ssa.Alloc, funcs map[*ssa.Function]bool) map[*ssa.Global]bool {
+	out := map[*ssa.Global]bool{}
+	if al == nil {
+		return out
+	}
+	derived := deriveAddrs(al, funcs)
+	for fn := range funcs {
+		if fn == nil {
+			continue
+		}
+		for _, b := range fn.Blocks {
+			for _, instr := range b.Instrs {
+				st, ok := instr.(*ssa.Store)
+				if !ok || st.Val == nil {
+					continue
+				}
+				if st.Val != al && !derived[st.Val] && stripToObject(st.Val) != al {
+					continue
+				}
+				gl, ok := stripToObject(st.Addr).(*ssa.Global)
+				if ok {
+					out[gl] = true
+				}
+			}
+		}
+	}
+	return out
+}
+
+func returnsGlobal(fn *ssa.Function, globs map[*ssa.Global]bool) bool {
+	if fn == nil {
+		return false
+	}
+	for _, b := range fn.Blocks {
+		for _, instr := range b.Instrs {
+			ret, ok := instr.(*ssa.Return)
+			if !ok {
+				continue
+			}
+			for _, r := range ret.Results {
+				if gl, ok := stripToObject(r).(*ssa.Global); ok && globs[gl] {
+					return true
+				}
+				load, ok := r.(*ssa.UnOp)
+				if ok && load.Op == token.MUL {
+					if gl, ok := load.X.(*ssa.Global); ok && globs[gl] {
+						return true
+					}
+				}
+			}
 		}
 	}
 	return false

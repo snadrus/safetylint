@@ -225,6 +225,20 @@ func TestNosharing(t *testing.T) {
 		"bad_field_inner",
 		"bad_range_inner",
 		"bad_export_func",
+		"bad_close_helper",
+		"bad_send_nested",
+		"bad_export_twolevel",
+		"bad_export_get",
+		"bad_embed_method",
+		"bad_ptr_in_slice",
+		"bad_ptr_in_field",
+		"bad_ptr_in_map",
+		"bad_bare_ptr",
+		"bad_after_send",
+		"bad_map_in_value",
+		"bad_stride_parent",
+		"bad_atomic_target",
+		"bad_iface_return",
 	)
 }
 
