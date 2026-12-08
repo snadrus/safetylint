@@ -318,7 +318,7 @@ func singleOwnerFieldOK(root ssa.Value, accesses []dataAccess, funcs map[*ssa.Fu
 			valid = false
 			break
 		}
-		if valid && sawOwner {
+		if valid && sawOwner && !spawnRepeats(g, rootCell, funcs) {
 			return true
 		}
 	}
@@ -861,6 +861,91 @@ func soleCallerAlloc(p *ssa.Parameter, funcs map[*ssa.Function]bool) *ssa.Alloc 
 		return nil
 	}
 	return found
+}
+
+// spawnRepeats reports that this go can run twice on the same cell.
+// New allocates the cell, so each call owns a fresh object. Start on an
+// existing object does not: two calls, or one call in a loop, start two
+// goroutines. sync.Once on the object still runs the body once.
+func spawnRepeats(g *ssa.Go, cell ssa.Value, funcs map[*ssa.Function]bool) bool {
+	if g == nil || goUnderObjectOnce(g) {
+		return false
+	}
+	hosts := []*ssa.Function{g.Parent()}
+	if g.Parent() != nil && g.Parent().Parent() != nil {
+		hosts = append(hosts, g.Parent().Parent())
+	}
+	for _, host := range hosts {
+		if host == nil || allocCreatedIn(cell, host) {
+			continue
+		}
+		if callsRepeat(host, funcs) {
+			return true
+		}
+	}
+	return false
+}
+
+func allocCreatedIn(cell ssa.Value, fn *ssa.Function) bool {
+	al, ok := cell.(*ssa.Alloc)
+	if !ok || al == nil || fn == nil || al.Parent() != fn {
+		return false
+	}
+	// A **T spill in this function holds a pointer the caller passed.
+	// Calling the function again starts another goroutine on that object.
+	t := types.Unalias(al.Type())
+	p, ok := t.(*types.Pointer)
+	if !ok {
+		return true
+	}
+	if _, isPtr := types.Unalias(p.Elem()).(*types.Pointer); isPtr {
+		return false
+	}
+	return true
+}
+
+func goUnderObjectOnce(g *ssa.Go) bool {
+	if g == nil {
+		return false
+	}
+	if onceDoCallback(g.Parent()) {
+		return true
+	}
+	return onceWrapsGo(g.Parent(), g)
+}
+
+// callsRepeat reports two calls of fn, or one call in a loop. A closure is
+// not a repeat by itself; its enclosing function is.
+func callsRepeat(fn *ssa.Function, funcs map[*ssa.Function]bool) bool {
+	if fn == nil || fn.Parent() != nil {
+		return false
+	}
+	n := 0
+	for caller := range funcs {
+		if caller == nil {
+			continue
+		}
+		for _, b := range caller.Blocks {
+			for _, instr := range b.Instrs {
+				c := callCommonOf(instr)
+				if c == nil {
+					continue
+				}
+				cal := c.StaticCallee()
+				if cal != fn && (cal == nil || cal.Origin() != fn) {
+					continue
+				}
+				if _, isGo := instr.(*ssa.Go); isGo {
+					continue
+				}
+				n++
+				if blockInCycle(b) {
+					return true
+				}
+			}
+		}
+	}
+	return n >= 2
 }
 
 func pkgOfFuncs(funcs map[*ssa.Function]bool) *ssa.Package {

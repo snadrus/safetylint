@@ -239,6 +239,17 @@ func TestNosharing(t *testing.T) {
 		"bad_stride_parent",
 		"bad_atomic_target",
 		"bad_iface_return",
+		"bad_start_twice",
+		"bad_start_loop",
+		"bad_two_go",
+		"bad_send_wrap",
+		"bad_select_ptr",
+		"bad_export_varfn",
+		"bad_starstar",
+		"bad_atomic_value",
+		"bad_overlap_slice",
+		"bad_rlock_write",
+		"bad_mutex_copy",
 	)
 }
 

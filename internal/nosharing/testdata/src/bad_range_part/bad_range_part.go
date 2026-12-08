@@ -9,7 +9,7 @@ func Run() {
 	go func() { // want `shared memory .* written without channel transfer`
 		defer wg.Done()
 		s := dst[0:3]
-		s[0] = 1
+		s[2] = 1
 	}()
 	go func() { // want `shared memory .* written without channel transfer`
 		defer wg.Done()

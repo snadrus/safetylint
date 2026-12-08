@@ -111,8 +111,15 @@ an exported function returns, is still reachable (`bad_export_twolevel`,
 `bad_export_get`). A write through a pointer loaded from a slice, map,
 struct field, bare cell, or `atomic.Pointer` is a write of the alloc that
 was stored there (`bad_ptr_in_slice`, `bad_ptr_in_field`, `bad_ptr_in_map`,
-`bad_bare_ptr`, `bad_atomic_target`). Sending that pointer on a channel
+`bad_bare_ptr`, `bad_atomic_target`). A second load (`**pp`) and
+`atomic.Value` are the same kind of pointer (`bad_starstar`,
+`bad_atomic_value`). Sending that pointer on a channel
 does not make a later write by the sender safe (`bad_after_send`).
+Calling the spawner twice, or once in a loop, starts two goroutines on
+the object (`bad_start_twice`, `bad_start_loop`). A slice index is
+counted from the reslice's low bound, so overlapping windows are not
+disjoint (`bad_overlap_slice`). A mutex passed by value is a different
+lock from the caller's (`bad_mutex_copy`).
 
 `bad_cancel_unlock` and `bad_cancel_relock_write` hold the mutex across
 the write. `bad_watcher_method` reads `n` only after a receive on a

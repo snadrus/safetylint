@@ -441,22 +441,28 @@ func objectGuardedRootsAfter(pass *analysis.Pass, roots []sharedRoot, funcs map[
 		if hasTiedMutex(findStructuralGuards(r), rAcc) {
 			continue
 		}
-		if freeStandingMutexGuards(rAcc, funcs, false) {
+		// rAcc is this SSA name only. A by-value mutex parameter is a
+		// different lock from the caller's mutex, and each name is held
+		// by its own copy. The union is the int both of them write.
+		if freeStandingMutexGuards(accesses, funcs, false) {
 			continue
 		}
 		if hasTiedMutex(findStructuralRWGuards(r), rAcc) {
 			continue
 		}
-		if freeStandingMutexGuards(rAcc, funcs, true) {
+		if freeStandingMutexGuards(accesses, funcs, true) {
 			continue
 		}
 		if atomicsOnlyAccesses(rAcc) {
 			continue
 		}
-		if consistentMutexGuards(rAcc, funcs) {
+		// Same union as the collective check. A subset lets a copied
+		// mutex cover the goroutine's write while the caller's mutex
+		// covers the caller's write.
+		if consistentMutexGuards(accesses, funcs) {
 			continue
 		}
-		if fieldMutexGuards(r, rAcc, funcs) {
+		if fieldMutexGuards(r, accesses, funcs) {
 			continue
 		}
 		// rAcc is only this root's names. The parent can read the same
@@ -1004,5 +1010,29 @@ func constIndexStore(acc dataAccess) (int64, bool) {
 	if !ok {
 		return 0, false
 	}
-	return val, true
+	// s := buf[5:15]; s[0] = 1 writes buf[5], not buf[0]. A non-constant
+	// low bound means the indexes cannot be proved disjoint.
+	idx := val
+	base := ia.X
+	seen := map[ssa.Value]bool{}
+	for base != nil && !seen[base] {
+		seen[base] = true
+		sl, ok := base.(*ssa.Slice)
+		if !ok {
+			if u, ok := base.(*ssa.UnOp); ok && u.Op == token.MUL {
+				base = u.X
+				continue
+			}
+			break
+		}
+		if sl.Low != nil {
+			low, ok := constInt(sl.Low)
+			if !ok {
+				return 0, false
+			}
+			idx += low
+		}
+		base = sl.X
+	}
+	return idx, true
 }

@@ -81,6 +81,16 @@ func writeThroughSlots(funcs map[*ssa.Function]bool, spawner *ssa.Function) []pt
 
 func writeThroughSlot(addr ssa.Value) (ptrSlot, bool) {
 	switch v := addr.(type) {
+	case *ssa.TypeAssert:
+		return writeThroughSlot(v.X)
+	case *ssa.Extract:
+		if ta, ok := v.Tuple.(*ssa.TypeAssert); ok && v.Index == 0 {
+			return writeThroughSlot(ta.X)
+		}
+	case *ssa.ChangeType:
+		return writeThroughSlot(v.X)
+	case *ssa.Convert:
+		return writeThroughSlot(v.X)
 	case *ssa.Call:
 		if recv, ok := atomicPtrCall(v, "Load"); ok {
 			return ptrSlot{base: recv, kind: "atomic"}, true
@@ -242,8 +252,23 @@ func allocsInSlot(slot ptrSlot, funcs map[*ssa.Function]bool) []*ssa.Alloc {
 		return out
 	}
 	if slot.kind == "ptr" {
-		for _, val := range valuesStoredIn(slot.base, funcs) {
+		// **pp loads p from pp, then x from p. Follow the pointer chain
+		// a few steps; each stored alloc is the same memory the load writes.
+		var frontier []ssa.Value
+		frontier = append(frontier, valuesStoredIn(slot.base, funcs)...)
+		seenVal := map[ssa.Value]bool{}
+		for len(frontier) > 0 && len(seenVal) < 8 {
+			val := frontier[0]
+			frontier = frontier[1:]
+			val = peelLoadedPtr(val)
+			if val == nil || seenVal[val] {
+				continue
+			}
+			seenVal[val] = true
 			add(val, "ptr", 0, false, 0)
+			if al, ok := stripToObject(val).(*ssa.Alloc); ok && al != nil {
+				frontier = append(frontier, valuesStoredIn(al, funcs)...)
+			}
 		}
 		return out
 	}
@@ -379,8 +404,9 @@ func atomicStoredPtrs(ptr ssa.Value, funcs map[*ssa.Function]bool) []ssa.Value {
 				if len(args) == 0 {
 					continue
 				}
-				// Receiver is Args[0] for a method.
-				out = append(out, args[len(args)-1])
+				// Receiver is Args[0] for a method. atomic.Value.Store
+				// boxes the pointer in an interface.
+				out = append(out, peelLoadedPtr(args[len(args)-1]))
 			}
 		}
 	}
@@ -424,6 +450,26 @@ func funcsExcept(all, drop map[*ssa.Function]bool) map[*ssa.Function]bool {
 		}
 	}
 	return out
+}
+
+func peelLoadedPtr(v ssa.Value) ssa.Value {
+	seen := map[ssa.Value]bool{}
+	for v != nil && !seen[v] {
+		seen[v] = true
+		switch x := v.(type) {
+		case *ssa.MakeInterface:
+			v = x.X
+		case *ssa.ChangeType:
+			v = x.X
+		case *ssa.Convert:
+			v = x.X
+		case *ssa.TypeAssert:
+			v = x.X
+		default:
+			return v
+		}
+	}
+	return v
 }
 
 func constInt(v ssa.Value) (int64, bool) {
