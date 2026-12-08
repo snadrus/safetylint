@@ -372,10 +372,29 @@ func allocReturned(cell ssa.Value) bool {
 				continue
 			}
 			for _, r := range ret.Results {
-				if r == al || derived[r] || stripToObject(r) == al {
+				if r == al || derived[r] || stripToObject(r) == al || loadOfStoredAlloc(r, al, derived) {
 					return true
 				}
 			}
+		}
+	}
+	return false
+}
+
+// loadOfStoredAlloc reports *cell where cell's store is al. SSA spills a
+// local `b := &Box{}` and returns the load of that spill.
+func loadOfStoredAlloc(r, al ssa.Value, derived map[ssa.Value]bool) bool {
+	u, ok := r.(*ssa.UnOp)
+	if !ok || u.Op != token.MUL || u.X == nil || u.X.Referrers() == nil {
+		return false
+	}
+	for _, ref := range *u.X.Referrers() {
+		st, ok := ref.(*ssa.Store)
+		if !ok || st.Addr != u.X || st.Val == nil {
+			continue
+		}
+		if st.Val == al || derived[st.Val] || stripToObject(st.Val) == al {
+			return true
 		}
 	}
 	return false
@@ -408,6 +427,89 @@ func writesExportedField(accesses []dataAccess) bool {
 	return false
 }
 
+// escapeEntryFuncs is every function another package can call with the
+// escaped object: an exported function or method, and a function stored
+// in an exported func variable.
+func escapeEntryFuncs(funcs map[*ssa.Function]bool, al *ssa.Alloc) []*ssa.Function {
+	var out []*ssa.Function
+	seen := map[*ssa.Function]bool{}
+	var pkg *ssa.Package
+	add := func(fn *ssa.Function) {
+		if fn == nil || seen[fn] {
+			return
+		}
+		if al != nil && al.Parent() != nil && fn.Pkg != nil && fn.Pkg != al.Parent().Pkg {
+			return
+		}
+		seen[fn] = true
+		out = append(out, fn)
+	}
+	for fn := range funcs {
+		if fn == nil || fn.Object() == nil || !fn.Object().Exported() {
+			continue
+		}
+		add(fn)
+		if pkg == nil {
+			pkg = fn.Pkg
+		}
+	}
+	if pkg == nil && al != nil && al.Parent() != nil {
+		pkg = al.Parent().Pkg
+	}
+	if pkg == nil {
+		return out
+	}
+	for fn := range funcs {
+		if fn == nil || fn.Pkg != pkg {
+			continue
+		}
+		for _, b := range fn.Blocks {
+			for _, instr := range b.Instrs {
+				st, ok := instr.(*ssa.Store)
+				if !ok {
+					continue
+				}
+				g, ok := stripToObject(st.Addr).(*ssa.Global)
+				if !ok || g.Object() == nil || !g.Object().Exported() {
+					continue
+				}
+				add(funcFromValue(st.Val))
+			}
+		}
+	}
+	if pkg.Prog != nil {
+		for _, mem := range pkg.Members {
+			typ, ok := mem.(*ssa.Type)
+			if !ok {
+				continue
+			}
+			for _, recv := range []types.Type{typ.Type(), types.NewPointer(typ.Type())} {
+				set := types.NewMethodSet(recv)
+				for i := 0; i < set.Len(); i++ {
+					sel := set.At(i)
+					if sel.Obj() == nil || !sel.Obj().Exported() {
+						continue
+					}
+					add(pkg.Prog.MethodValue(sel))
+				}
+			}
+		}
+	}
+	return out
+}
+
+func funcFromValue(v ssa.Value) *ssa.Function {
+	switch x := v.(type) {
+	case *ssa.Function:
+		return x
+	case *ssa.MakeClosure:
+		fn, _ := x.Fn.(*ssa.Function)
+		return fn
+	default:
+		return nil
+	}
+}
+
 // appendConflictingEscapes adds accesses from exported functions that
 // another package can call on root, when root leaves this package and
 // those functions touch a location this goroutine also writes or reads.
@@ -432,13 +534,7 @@ func appendConflictingEscapes(root ssa.Value, accesses []dataAccess, funcs, goro
 	for _, acc := range accesses {
 		seen[acc.instr] = true
 	}
-	for fn := range funcs {
-		if fn == nil || fn.Object() == nil || !fn.Object().Exported() {
-			continue
-		}
-		if fn.Pkg != nil && al.Parent() != nil && fn.Pkg != al.Parent().Pkg {
-			continue
-		}
+	for _, fn := range escapeEntryFuncs(funcs, al) {
 		var params []*ssa.Parameter
 		for _, p := range exportedRecvParams(fn) {
 			match, _ := receiverMatchesAlloc(p, al)
@@ -470,8 +566,44 @@ func appendConflictingEscapes(root ssa.Value, accesses []dataAccess, funcs, goro
 	return accesses
 }
 
+// allocStoredThrough returns the single Alloc stored into a **T spill.
+func allocStoredThrough(al *ssa.Alloc) *ssa.Alloc {
+	if al == nil || al.Referrers() == nil {
+		return nil
+	}
+	t := types.Unalias(al.Type())
+	p, ok := t.(*types.Pointer)
+	if !ok {
+		return nil
+	}
+	if _, ok := types.Unalias(p.Elem()).(*types.Pointer); !ok {
+		return nil
+	}
+	var found *ssa.Alloc
+	for _, ref := range *al.Referrers() {
+		st, ok := ref.(*ssa.Store)
+		if !ok || st.Addr != al || st.Val == nil {
+			continue
+		}
+		inner, ok := stripToObject(st.Val).(*ssa.Alloc)
+		if !ok {
+			return nil
+		}
+		if found != nil && found != inner {
+			return nil
+		}
+		found = inner
+	}
+	return found
+}
+
 func escapeAlloc(root ssa.Value, funcs map[*ssa.Function]bool) *ssa.Alloc {
 	if al, ok := canonicalOwnedCell(root).(*ssa.Alloc); ok && al != nil {
+		// A closure spill is **T. The object another package can call
+		// methods on is the alloc stored into that spill.
+		if inner := allocStoredThrough(al); inner != nil {
+			return inner
+		}
 		return al
 	}
 	if p, ok := stripToObject(root).(*ssa.Parameter); ok {

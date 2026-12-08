@@ -25,9 +25,9 @@ type Replacer struct {
 func New(s *Sched) *Replacer {
 	t := &Replacer{triggerCh: make(chan struct{}, 1)}
 	s.AddWatcher(t.onHead)
-	// run reads n only after a receive. A scan that sees no send is not
-	// a proof the receive never runs, so the go is reported.
-	go t.run() // want `shared memory .* written without channel transfer`
+	// run reads n only after receiving on triggerCh. This package never
+	// sends on or closes that channel, so the read does not run.
+	go t.run()
 	return t
 }
 

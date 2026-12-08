@@ -6,8 +6,8 @@ import (
 	"padlib"
 )
 
-// Stride workers call a cross-package pad helper. The bounds are not
-// constant indexes, so the go is reported.
+// Each worker owns [w*chunk, (w+1)*chunk). The tiles i*127:(i+1)*127 and
+// i*128:(i+1)*128 are disjoint for those ranges.
 func Run(n int) {
 	unpadded := make([]byte, n*127)
 	padded := make([]byte, n*128)
@@ -18,7 +18,7 @@ func Run(n int) {
 		start := w * chunkPerWorker
 		end := min((w+1)*chunkPerWorker, n)
 		wg.Add(1)
-		go func(start, end int) { // want `shared memory .* written without channel transfer`
+		go func(start, end int) {
 			defer wg.Done()
 			for i := start; i < end; i++ {
 				in := unpadded[i*127 : (i+1)*127]

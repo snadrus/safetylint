@@ -19,7 +19,7 @@ func Run() {
 		bufLk.Unlock()
 		workBuffer[0][0] = 2
 		workWg.Add(1)
-		go func() { // want `shared memory .* written without channel transfer`
+		go func() {
 			defer workWg.Done()
 			hashChunk(workBuffer)
 			bufLk.Lock()

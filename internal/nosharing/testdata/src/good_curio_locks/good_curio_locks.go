@@ -60,7 +60,7 @@ func (i *Index) lockWith(k int) {
 
 	slk.lock()
 
-	go func() { // want `shared memory .* written without channel transfer`
+	go func() {
 		i.lk.Lock()
 		slk.unlock()
 		slk.refs--

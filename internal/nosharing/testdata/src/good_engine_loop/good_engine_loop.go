@@ -1,8 +1,8 @@
 package good_engine_loop
 
-// One event-loop goroutine owns the maps, and other goroutines only
-// send on the channel. "This package starts the loop once" is not a
-// memory-model rule, so the go is reported.
+// names is written in New before the call that reaches the go, so that
+// write happens-before the loop. seen is written only by the loop. Emit
+// only sends on the channel.
 type event struct {
 	name string
 	id   int
@@ -28,7 +28,7 @@ func New(names []string) *engine { // want New:"writesParams none"
 }
 
 func (e *engine) startLoop() {
-	go func() { // want `shared memory .* written without channel transfer`
+	go func() {
 		for ev := range e.events {
 			if !e.names[ev.name] {
 				continue

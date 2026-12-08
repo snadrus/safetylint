@@ -25,9 +25,10 @@ func proxyCopy(dst, src *Conn, errc chan<- error) {
 	}
 }
 
+// Each Conn has one reader and one writer, in opposite directions.
 func Run() {
 	a, b := &Conn{}, &Conn{}
 	errc := make(chan error, 2)
-	go proxyCopy(a, b, errc) // want `shared memory .* written without channel transfer`
-	go proxyCopy(b, a, errc) // want `shared memory .* written without channel transfer`
+	go proxyCopy(a, b, errc)
+	go proxyCopy(b, a, errc)
 }

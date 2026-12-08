@@ -46,11 +46,15 @@ checks that are not rules.
     match a memory-model rule: the same sync.Mutex (Unlock happens-before
     the next Lock), the same sync.RWMutex (writers take Lock; readers take
     Lock or RLock), every access to the variable a sync/atomic operation,
-    or distinct slice or array elements named by constant indexes or by a
-    subslice whose low and high are both constants. TryLock and
-    TryRLock count only on the path where the boolean is true. Stride and
-    affine splits, pool leases, role tables, and single-owner goroutines
-    do not accept a race.
+    distinct slice or array elements named by constant indexes, by a
+    subslice whose low and high are both constants, or by the stride or
+    affine ranges in docs/facts.md, a channel send/receive pair (including
+    an index received, used, and sent back), or a single goroutine whose
+    access set is closed and whose go does not run twice. Program order
+    includes a write in a caller before every call that reaches the go.
+    TryLock and TryRLock count only on the path where the boolean is true.
+    Role tables, stack-pool checkout, and a captured-variable snapshot do
+    not accept a race.
   - Values may transfer between goroutines through channels. If a sent value
     contains pointers, those pointees are frozen after send: no further writes
     through the sender's or receiver's view of that memory are allowed.
@@ -358,6 +362,12 @@ func (a *analyzer) checkGoCallee(g *ssa.Go, spawner, callee *ssa.Function, globa
 		if loopLocalCellOK(root.val, spawner, g) {
 			writtenAfter = false
 		}
+		// A receive that cannot complete does not run the code after it.
+		// The channel must have no send and no close anywhere this
+		// package can reach, including a select or a helper.
+		if goroutineAccessesAreDead(root.val, reachable, allFuncs) {
+			continue
+		}
 		// WaitGroup fan-out/join: exclusive ownership of result locals after Wait
 		// (also read-only captures while workers run). Only this root's cell —
 		// not same-type sharePeers — may prove the join (same-type peers are
@@ -446,10 +456,21 @@ func (r sharedRoot) describe() string {
 	return r.val.String()
 }
 
-// mainLineProofsOK used to accept cancel-unlock shapes, stack-pool
-// checkout, Once-wrapped ownership, and the websocket one-reader
-// contract. None of those is a memory-model rule. docs/facts.md.
+// mainLineProofsOK is the two library rules that are not a mutex or a
+// channel edge inside the guard cascade. sync.Once runs its callback
+// once, so a go inside Do starts one goroutine; the fields that
+// goroutine writes must have no other access. A websocket connection's
+// documented contract is one concurrent reader and one concurrent writer.
 func (a *analyzer) mainLineProofsOK(root ssa.Value, peers []sharedRoot, spawner, callee *ssa.Function, g *ssa.Go, reachable, allFuncs map[*ssa.Function]bool) bool {
+	ctor := allocParentOf(root, spawner, g)
+	preShare := a.funcsHappensBeforeGo(spawner, g)
+	if singleGoroOwnOK(root, spawner, g, reachable, allFuncs, ctor, preShare) {
+		return true
+	}
+	if websocketPairOK(peers, spawner, g, reachable) {
+		return true
+	}
+	_ = callee
 	return false
 }
 

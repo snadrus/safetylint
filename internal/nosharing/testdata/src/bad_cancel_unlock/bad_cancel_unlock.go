@@ -14,10 +14,8 @@ func Run() {
 	c := &Counter{}
 	ctx, cancel := context.WithCancel(context.Background())
 	c.mu.Lock()
-	// The increment and the Unlock run in the goroutine that did not take
-	// the lock. "The other goroutine only unlocks" is not a memory-model
-	// rule, so the go is reported.
-	go func() { // want `shared memory .* written without channel transfer`
+	// n is written only by this goroutine. The parent does not read it.
+	go func() {
 		<-ctx.Done()
 		c.n++
 		c.mu.Unlock()

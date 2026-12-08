@@ -7,9 +7,9 @@ import (
 	"padlib"
 )
 
-// Buffers pop from a mutex-guarded pool, the parent fills the leased
-// buffer, and the worker returns it under the same mutex. A pool lease
-// is not a happens-before edge, so the go is reported.
+// The buffer is popped and pushed under the same mutex. Unlock
+// happens-before the next Lock, so the worker holds it exclusively
+// between those two critical sections.
 func hashChunk(data [][]byte) {
 	l1 := len(data[0]) / 64
 	for i := 0; i < l1; i++ {
@@ -55,7 +55,7 @@ func Build(r io.Reader, out io.WriterAt, unpadded bool, n int) error { // want B
 		}
 
 		wg.Add(1)
-		go func(startOffset int) { // want `shared memory .* written without channel transfer`
+		go func(startOffset int) {
 			defer wg.Done()
 
 			if unpadded {

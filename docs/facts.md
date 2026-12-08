@@ -9,8 +9,11 @@ success meanwhile.
 ## Rules the checker may use
 
 **Program order.** In one goroutine, a write that happens before a `go`
-statement happens before that goroutine starts. A write after `go` in the
-same goroutine does not.
+statement happens before that goroutine starts. That includes a write in
+a caller, before every call that reaches the `go`: the caller and the
+function that contains the `go` are the same goroutine. A write after
+`go`, or in a caller that can also run while that goroutine is alive,
+does not.
 
 **The `go` statement copies its arguments.** A pointer-free value copied at
 `go` is not the caller's variable. A map, slice, or pointer in that value
@@ -21,7 +24,11 @@ copy, so a "snapshot" of a captured variable is not this rule.
 variable, and each field of a struct is a distinct variable. Two constant
 indexes are distinct only after adding the low bound of every reslice. A
 subslice whose low and high are both constants is exactly those elements.
-Non-constant bounds are not this rule.
+Half-open ranges `start = w*k`, `end = min((w+1)*k, n)` are disjoint for
+distinct `w`, and so are tiles `dst[i*K:(i+1)*K]` when each goroutine owns
+a pairwise-disjoint range of `i` and `K` does not change. An access that
+is not inside one of those tiles is a different access, and the check
+refuses. Any other non-constant bound is not this rule.
 
 **Per-iteration loop variables (Go 1.22).** A variable declared in a loop
 is a different variable on each iteration. A closure captures that
@@ -47,48 +54,74 @@ that `Wait` is ordered with the goroutine's access before `Done`. A
 `Wait` on a different group is not this rule.
 
 **`sync.Once`.** The return of the function passed to `Do` happens before
-any later `Do` returns. `Once` does not join a goroutine that function
-started.
+any later `Do` returns. `Do` runs that function once, so a `go` inside it
+starts once. `Once` does not join that goroutine, and it does not order
+the goroutine's later writes with anyone else.
 
 **Channels.** A send happens before the corresponding receive completes.
 The close of a channel happens before a receive that observes the close.
 Those edges order the operations the checker can see. They do not make a
-later write by the sender race-free. A receive does not delete the code
-after it unless every way to send or close that channel has been ruled
-out. Partial "nothing sends" scans are not that rule.
+later write by the sender race-free. An index received from a channel,
+used to address one element, and sent back on that channel is ordered by
+those two edges: the next receive of that index cannot complete until the
+send. A use of the index after the send-back is not ordered.
+A receive does not delete the code after it unless no instruction in the
+package sends on or closes that channel. Accesses dominated by that
+receive then do not run. A send the scan can miss is not this rule.
 
 **Package initialization.** If package p imports q, q's init functions
 finish before p's start. `main.main` starts after every init function.
 A goroutine started during init is concurrent with `main`.
 
+**One goroutine.** A data race is two concurrent conflicting accesses of
+one variable. A variable whose every access is in one goroutine, or
+happens before that goroutine's `go`, is not racing. The set is every
+access when the field is unexported or the object does not leave the
+package, and, when the object is returned, when every exported function,
+promoted method, and function stored in an exported variable that can
+reach it is included. A map, slice, or pointer field of a value-receiver
+copy is still the caller's variable. The `go` is one execution when it is
+not in a loop and not reached from two call sites of a function that does
+not allocate the object, or the allocation is fresh on each call, or
+`sync.Once` wraps the `go`. A second call, a loop, or an entry point that
+was not included is still a race.
+
+**The same mutex around a handoff.** A value removed from a slice under a
+mutex and put back under that same mutex is exclusively held between the
+two critical sections. `Unlock` happens before the next `Lock`, so the
+next pop cannot run until the push. Writes while it is held, including
+writes in the spawning goroutine before its `go`, are inside that
+interval.
+
 **Documented library types.** A standard library type the library documents
 as safe for concurrent use (`sync.Mutex` itself, `context.Context`,
 `sync.Map`, and the other anchors in `stdlibsafe.go`) may be shared.
-A type this checker derived, or a `//safetylint:concurrentsafe` comment,
-is not that documentation.
+Replacing that pointer after `go` is a write of the pointer word and races
+with a method call on the old pointer. A type this checker derived, or a
+`//safetylint:concurrentsafe` comment, is not that documentation.
+`gorilla/websocket` documents one concurrent reader and one concurrent
+writer per connection. The goroutine that calls `ReadMessage` or
+`WriteMessage` counts, including the function that starts the other
+goroutine. A second reader or a second writer is a race. A local `Conn`
+with those two methods is held to the same contract.
 
 ## Not rules, so not accepts
 
 These were accepts. Each one cleared a real race, or is the same kind of
 guess. They no longer accept.
 
-- One goroutine in this package owns the object (`singleOwner`, per-field
-  owner). Nothing in the language makes a second call, a loop, or another
-  package's call disappear.
-- `sync.Once` plus "the goroutine is the only writer." `Once` runs the
-  callback once. It does not own the fields the callback's goroutine
-  keeps writing.
-- Stride and affine splits of a slice, and any split whose bounds are
-  not constants. "The loops look disjoint" is not "these indexes are
-  different constants."
-- A pool or channel-token lease. Handing a buffer out and getting it back
-  is a protocol on top of the channel rule. The protocol is not itself a
-  happens-before edge unless the send and the receive are the edges.
-- A curated reader/writer role table.
+- "One goroutine in this file" without the closed access set and the
+  single-execution conditions above. A second call, a loop, or another
+  package's call does not disappear.
+- A split of a slice whose bounds are not the constant, stride, or affine
+  form above. "The loops look disjoint" is not that arithmetic.
+- A pool or channel-token protocol whose send, receive, or mutex edges
+  the checker cannot see.
+- A curated reader/writer role table. The websocket contract above is the
+  library's documented limit, not a table of function names.
 - A stack pool popped under a lock, treated as exclusive after the unlock.
-- A goroutine that only unlocks, classified by its shape.
-- One reader and one writer on a `websocket.Conn`, taken from the library's
-  advice rather than from a happens-before edge the checker sees.
+- A goroutine that only unlocks, classified by that shape. The mutex
+  variable or the one-goroutine rule is the proof.
 - "This channel is never sent on," when the scan can miss a `select`, a
   helper, or a value stored in a field.
 - A captured struct treated as a private snapshot. The closure shares the

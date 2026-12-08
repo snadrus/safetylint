@@ -1,8 +1,7 @@
 package good_share_replaced
 
-// The param is stored, then the field is replaced with a private copy
-// before the goroutine starts. Definite replacement of a field is not
-// a memory-model rule the checker uses, so the go is reported.
+// The param is replaced with a private copy before the go. That store
+// happens-before the goroutine, and the copy's map is written only there.
 type root struct {
 	tree map[string]int
 }
@@ -18,7 +17,7 @@ func clone(m map[string]int) map[string]int {
 func Enable(obj map[string]int) { // want Enable:"writesParams none"
 	r := &root{tree: obj}
 	r.tree = clone(obj)
-	go r.monitor() // want `shared memory .* written without channel transfer`
+	go r.monitor()
 }
 
 func (r *root) monitor() {

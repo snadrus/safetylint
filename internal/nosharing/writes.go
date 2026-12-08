@@ -646,7 +646,13 @@ func deriveAddrs(root ssa.Value, funcs map[*ssa.Function]bool) map[ssa.Value]boo
 func derivesFrom(instr ssa.Instruction, set map[ssa.Value]bool) bool {
 	switch in := instr.(type) {
 	case *ssa.FieldAddr:
-		return set[in.X]
+		// A value parameter is copied into a local before its fields are
+		// used. Map, slice, and pointer fields of that copy are the same
+		// variables as the caller's.
+		if set[in.X] {
+			return true
+		}
+		return refFieldOfCopiedStruct(in, set)
 	case *ssa.IndexAddr:
 		return set[in.X]
 	case *ssa.Slice:
@@ -702,6 +708,46 @@ func deriveOwnAddrs(root ssa.Value, funcs map[*ssa.Function]bool) map[ssa.Value]
 		}
 	}
 	return out
+}
+
+// refFieldOfCopiedStruct is a field address of a local that a struct
+// value from set was stored into. Only reference fields alias the
+// original; an int field of a value copy is a different variable.
+func refFieldOfCopiedStruct(fa *ssa.FieldAddr, set map[ssa.Value]bool) bool {
+	al, ok := fa.X.(*ssa.Alloc)
+	if !ok || al.Referrers() == nil || !referenceType(fieldElemType(fa.Type())) {
+		return false
+	}
+	for _, ref := range *al.Referrers() {
+		st, ok := ref.(*ssa.Store)
+		if !ok || st.Addr != al || !set[st.Val] {
+			continue
+		}
+		// Only a copy of the parameter itself. A value received from a
+		// channel, or loaded from a field, is a different variable.
+		if _, isParam := st.Val.(*ssa.Parameter); isParam {
+			return true
+		}
+	}
+	return false
+}
+
+func fieldElemType(t types.Type) types.Type {
+	if p, ok := t.(*types.Pointer); ok {
+		return p.Elem()
+	}
+	return t
+}
+
+func referenceType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	switch t.Underlying().(type) {
+	case *types.Map, *types.Slice, *types.Pointer, *types.Chan, *types.Interface, *types.Signature:
+		return true
+	}
+	return false
 }
 
 func derivesFromOwn(instr ssa.Instruction, set map[ssa.Value]bool) bool {

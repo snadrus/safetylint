@@ -14,6 +14,11 @@ Curio-specific special case.
 
 ## Per-field single owner
 
+A field is not racing when every access of that field is in one goroutine
+or happens-before its `go`, the field is unexported or every exported
+entry point is in the set, and the `go` does not run twice. The Curio
+objects below are still open: that closed set has not been shown for them.
+
 `Provider.announceURLs` and `Provider.latest` are read and written only from
 `startPublishing` / `publishHead` / `publishhttp`, which run on the one
 goroutine started by `StartPublishing`. HTTP handlers on the same `Provider`
@@ -67,9 +72,10 @@ another function. `makeDealProvider` is the same shape for `DealProvider`:
 the constructor stores, then `go checkMinerInfos`, and the spill of the
 pointer is what gets reported.
 
-Stores in the function that created the closure, before the `go`, happen
-before that goroutine, including through one spill of the pointer. Stores
-after the `go`, and stores in some other caller, still count.
+A write that runs before every call reaching the `go` happens before that
+goroutine, including through one spill of the pointer. Stores after the
+`go`, and stores in some other caller that can run concurrently, still
+count. These Curio sites stay open until that is shown for each of them.
 
 ## A copied callback
 

@@ -7,6 +7,8 @@ type Writer struct {
 	n        int
 }
 
+// n is written only in this goroutine. The index is received from
+// throttle and sent back, so the tile write is ordered by that channel.
 func (w *Writer) Write() { // want Write:"mayShareParams recv:write"
 	if w.throttle == nil {
 		w.throttle = make(chan int, 1)
@@ -18,7 +20,7 @@ func (w *Writer) Write() { // want Write:"mayShareParams recv:write"
 	w.n++
 	idx := <-w.throttle
 	copy(w.tbufs[idx][:], w.buf[:])
-	go func() { // want `shared memory .* written without channel transfer`
+	go func() {
 		defer func() { w.throttle <- idx }()
 		w.tbufs[idx][0] = 1
 	}()

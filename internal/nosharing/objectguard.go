@@ -398,6 +398,11 @@ func objectGuardedRootsAfter(pass *analysis.Pass, roots []sharedRoot, funcs map[
 	if len(dataRoots) > 0 && fieldMutexGuards(dataRoots[0], accesses, funcs) {
 		return true
 	}
+	// Program order, distinct fields, one goroutine on a fresh object,
+	// stride and affine index arithmetic, and channel-token happens-before.
+	if len(dataRoots) > 0 && memoryModelOK(dataRoots[0], accesses, funcs, spawner, g, preShare, blockPartition) {
+		return true
+	}
 
 	// Atomics (and other per-object proofs) run per written root so values
 	// loaded from atomic cells do not poison the parent object.

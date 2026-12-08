@@ -14,7 +14,7 @@ func Run() {
 	c := &Counter{}
 	ctx, cancel := context.WithCancel(context.Background())
 	c.mu.Lock()
-	go func() { // want `shared memory .* written without channel transfer`
+	go func() {
 		<-ctx.Done()
 		c.mu.Unlock()
 	}()

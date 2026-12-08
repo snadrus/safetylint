@@ -2,9 +2,8 @@ package good_ctor_freeze
 
 import "sync"
 
-// New fills the engine, then calls a helper that spawns the loop.
-// Writes in the caller are not program order at the go inside the
-// helper, so the go is reported. done is still taken under mu.
+// New writes names and order before the call that reaches the go, so
+// those writes happen-before the loop. done is taken under mu.
 type engine struct {
 	names map[string]int
 	order []string
@@ -27,7 +26,7 @@ func New(names []string) *engine { // want New:"writesParams none"
 }
 
 func (e *engine) start() {
-	go func() { // want `shared memory .* written without channel transfer`
+	go func() {
 		for _, n := range e.order {
 			_ = e.names[n]
 			e.mu.Lock()
