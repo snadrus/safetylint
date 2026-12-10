@@ -10,7 +10,9 @@ func (o *Obj) loop() {
 
 func New() *Obj {
 	o := &Obj{n: 1}
-	go o.loop() // want `shared memory .* written without channel transfer and no proven lock/atomic/partition guard`
+	// n is unexported. The composite write happens-before this go, and
+	// no other function in the package writes n on this object.
+	go o.loop()
 	return o
 }
 
@@ -24,5 +26,7 @@ func (o *Obj) loopMethod() {
 
 func BadMethod() {
 	o := &Obj{n: 1}
-	go o.loopMethod() // want `shared memory .* written without channel transfer and no proven lock/atomic/partition guard`
+	// bump runs only on this goroutine. n is unexported, and this object
+	// does not leave the function.
+	go o.loopMethod()
 }

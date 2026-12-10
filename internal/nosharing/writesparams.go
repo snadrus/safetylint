@@ -1,6 +1,9 @@
 package nosharing
 
 import (
+	"go/token"
+	"go/types"
+
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/ssa"
 )
@@ -133,6 +136,145 @@ func (a *analyzer) paramWritten(p ssa.Value, funcs map[*ssa.Function]bool) bool 
 			if acc.write {
 				return true
 			}
+		}
+	}
+	// A value parameter is copied into a local. Storing that copy does
+	// not write the caller, but a map update or slice-element store
+	// through the copy still mutates the caller's references.
+	for _, spill := range valueSpills(p, funcs) {
+		for _, acc := range collectDataAccessesDeepPass(pass, spill, funcs, visiting) {
+			if spillSharesWrite(acc, spill) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// valueSpills reports locals the value parameter is copied into.
+// Pointer parameters are shared references and are handled as aliases.
+func valueSpills(p ssa.Value, funcs map[*ssa.Function]bool) []ssa.Value {
+	if p == nil || !mayContainPointers(p.Type()) {
+		return nil
+	}
+	if _, ok := p.Type().Underlying().(*types.Pointer); ok {
+		return nil
+	}
+	var out []ssa.Value
+	seen := map[ssa.Value]bool{}
+	for fn := range funcs {
+		if fn == nil {
+			continue
+		}
+		for _, b := range fn.Blocks {
+			for _, instr := range b.Instrs {
+				st, ok := instr.(*ssa.Store)
+				if !ok || st.Val != p {
+					continue
+				}
+				al, ok := stripToObject(st.Addr).(*ssa.Alloc)
+				if !ok || al == nil || seen[al] {
+					continue
+				}
+				seen[al] = true
+				out = append(out, al)
+			}
+		}
+	}
+	return out
+}
+
+// spillSharesWrite reports a write of a reference loaded out of the value
+// copy: a map update, a slice element, or a pointer field. A store of the
+// copy itself, or of one of its scalar fields, changes only the copy.
+func spillSharesWrite(acc dataAccess, spill ssa.Value) bool {
+	if !acc.write || spill == nil {
+		return false
+	}
+	switch in := acc.instr.(type) {
+	case *ssa.MapUpdate:
+		return valueFromSpill(in.Map, spill)
+	case *ssa.Store:
+		if ia, ok := in.Addr.(*ssa.IndexAddr); ok {
+			return valueFromSpill(ia.X, spill)
+		}
+		return pointerFieldFromSpill(in.Addr, spill)
+	case *ssa.Call:
+		return callWritesSpillRef(in.Common(), spill)
+	case *ssa.Defer:
+		return callWritesSpillRef(in.Common(), spill)
+	default:
+		return false
+	}
+}
+
+func callWritesSpillRef(c *ssa.CallCommon, spill ssa.Value) bool {
+	if c == nil {
+		return false
+	}
+	for _, arg := range c.Args {
+		if arg == nil || !valueFromSpill(arg, spill) {
+			continue
+		}
+		switch arg.Type().Underlying().(type) {
+		case *types.Map, *types.Slice, *types.Pointer:
+			return true
+		}
+	}
+	return false
+}
+
+func pointerFieldFromSpill(addr, spill ssa.Value) bool {
+	u, ok := addr.(*ssa.UnOp)
+	if !ok || u.Op != token.MUL {
+		return false
+	}
+	fa, ok := u.X.(*ssa.FieldAddr)
+	if !ok || fa.X == nil {
+		return false
+	}
+	if fa.X != spill && stripToObject(fa.X) != stripToObject(spill) {
+		return false
+	}
+	st, ok := underlyingStruct(fa.X.Type())
+	if !ok || fa.Field < 0 || fa.Field >= st.NumFields() {
+		return false
+	}
+	return typeIsSeparateRef(st.Field(fa.Field).Type())
+}
+
+func valueFromSpill(v, spill ssa.Value) bool {
+	if v == nil || spill == nil {
+		return false
+	}
+	spillObj := stripToObject(spill)
+	seen := map[ssa.Value]bool{}
+	for v != nil && !seen[v] {
+		seen[v] = true
+		if v == spill || (spillObj != nil && stripToObject(v) == spillObj) {
+			return true
+		}
+		switch x := v.(type) {
+		case *ssa.UnOp:
+			v = x.X
+		case *ssa.FieldAddr:
+			v = x.X
+		case *ssa.Field:
+			v = x.X
+		case *ssa.IndexAddr:
+			v = x.X
+		case *ssa.Index:
+			v = x.X
+		case *ssa.Slice:
+			v = x.X
+		case *ssa.Lookup:
+			v = x.X
+		case *ssa.ChangeType:
+			v = x.X
+		case *ssa.Convert:
+			v = x.X
+		default:
+			return false
 		}
 	}
 	return false

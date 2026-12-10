@@ -13,7 +13,7 @@ func Run(n int) {
 		end := min((w+1)*k, n)
 		_ = start
 		_ = end
-		go func() { // want `shared memory` `shared memory`
+		go func() { // want `shared memory`
 			// Whole-buffer helper args are not a stride tile.
 			pad(unpadded, padded)
 		}()

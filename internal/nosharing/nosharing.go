@@ -35,22 +35,26 @@ import (
 
 const Doc = `refuse memory shared between goroutines except via frozen channels
 
-The nosharing analyzer proves the absence of data races under a channel-only
-sharing discipline, with proven lock / atomic / partition exceptions:
+The nosharing analyzer proves the absence of data races from the Go memory
+model and the sync library. A passing check is one of those rules, not a
+pattern that merely looks exclusive. docs/facts.md names each rule and the
+checks that are not rules.
 
   - Memory shared with a goroutine via capture, argument, or global must be
-    provably read-only, be *sync.WaitGroup / *sync.Once / *sync.Mutex, be
-    context.Context / *net/http.Server (stdlib concurrent protocols), or pass
-    the guard cascade: tied sync.Mutex field (including Lock/Unlock/RLock/
-    RUnlock methods that always wrap that field); free-standing package
-    Mutex/RWMutex held at every touch; RWMutex Lock writes / Lock|RLock reads;
-    concurrent touches only via sync/atomic; const-index or stride-partitioned
-    slice/array writers; a consistent (possibly non-tied) mutex; per-field
-    mutexes; exclusive channel-token / pool leases; or a curated
-    one-reader/one-writer role contract. ConcurrentSafe types (derived or
-    curated: os.File, http.Client/Server, sql.DB, context, sync.Map, …)
-    may be shared without caller-side synchronization. TryLock/TryRLock
-    only count on proven-true paths.
+    provably read-only, be a sync object (WaitGroup, Once, Mutex, RWMutex),
+    be a standard library type documented as safe for concurrent use, or
+    match a memory-model rule: the same sync.Mutex (Unlock happens-before
+    the next Lock), the same sync.RWMutex (writers take Lock; readers take
+    Lock or RLock), every access to the variable a sync/atomic operation,
+    distinct slice or array elements named by constant indexes, by a
+    subslice whose low and high are both constants, or by the stride or
+    affine ranges in docs/facts.md, a channel send/receive pair (including
+    an index received, used, and sent back), or a single goroutine whose
+    access set is closed and whose go does not run twice. Program order
+    includes a write in a caller before every call that reaches the go.
+    TryLock and TryRLock count only on the path where the boolean is true.
+    Role tables, stack-pool checkout, and a captured-variable snapshot do
+    not accept a race.
   - Values may transfer between goroutines through channels. If a sent value
     contains pointers, those pointees are frozen after send: no further writes
     through the sender's or receiver's view of that memory are allowed.
@@ -330,6 +334,7 @@ func (a *analyzer) checkGoCallee(g *ssa.Go, spawner, callee *ssa.Function, globa
 	// still see writes inside the started goroutine.
 	reachable := reachableFuncs(callee, callee.Pkg)
 	seen := map[string]bool{}
+	var unproven []sharedRoot
 
 	for _, root := range roots {
 		if isChanType(root.val.Type()) {
@@ -352,16 +357,16 @@ func (a *analyzer) checkGoCallee(g *ssa.Go, spawner, callee *ssa.Function, globa
 
 		writtenInGoro := a.writtenIn(root.val, reachable, true)
 		writtenAfter := isWrittenAfterGo(root.val, spawner, g, a.funcs, reachable)
-		// Struct/array value snapshots captured into a goroutine and only
-		// read there: ignore spawner reassignment of the capture cell
-		// (loop-local map lookups under a lock, Go 1.22+ per-iteration vars).
-		if writtenAfter && !writtenInGoro && valueSnapshotReadOnly(root.val, spawner, g) {
-			writtenAfter = false
-		}
-		// Per-iteration loop-local Alloc: the go captures this iteration's
-		// cell; post-go whole-cell stores are the next iteration's instance.
+		// Go 1.22+: a variable declared in the loop is a different
+		// variable on each iteration. The closure captures that one.
 		if loopLocalCellOK(root.val, spawner, g) {
 			writtenAfter = false
+		}
+		// A receive that cannot complete does not run the code after it.
+		// The channel must have no send and no close anywhere this
+		// package can reach, including a select or a helper.
+		if goroutineAccessesAreDead(root.val, reachable, allFuncs) {
+			continue
 		}
 		// WaitGroup fan-out/join: exclusive ownership of result locals after Wait
 		// (also read-only captures while workers run). Only this root's cell —
@@ -379,45 +384,61 @@ func (a *analyzer) checkGoCallee(g *ssa.Go, spawner, callee *ssa.Function, globa
 		if writtenInGoro || writtenAfter {
 			// Atomics-only first on this root alone (denylist Filter): peer
 			// unions must not demand a mutex for pure atomic.Pointer cells.
-			if atomicsOnlyAccesses(collectDataAccessesDeep(root.val, allFuncs, map[ssa.Value]bool{})) {
-				for _, r := range roots {
-					seen["write:"+typeKey(r.val)] = true
-				}
+			accs := appendConflictingEscapes(root.val, collectDataAccessesDeep(root.val, allFuncs, map[ssa.Value]bool{}), allFuncs, reachable)
+			if atomicsOnlyAccesses(accs) {
+				a.markProved(seen, root.val, roots, spawner, g, allFuncs)
 				continue
 			}
 			// Same-object peers only (not same-type): unrelated *T locals must
 			// not poison the lock proof. Pre-go construction stores in the
 			// spawner are before the share and are ignored.
-			// One proven root covers the other names at this go. Distinct
-			// objects are not both roots here: multi-caller parameters are
-			// not aliases (look(a) and look(b)).
+			// A proof covers this object's aliases only. src and dst are
+			// both roots and stay separate.
 			peers := sameObjectPeersGo(root.val, roots, spawner, g, allFuncs)
 			if mutexGuardsGoRootsAfter(a.pass, peers, allFuncs, spawner, g, a.funcsHappensBeforeGo(spawner, g)) {
-				for _, r := range roots {
-					seen["write:"+typeKey(r.val)] = true
-				}
+				a.markProved(seen, root.val, roots, spawner, g, allFuncs)
 				continue
 			}
 			if a.mainLineProofsOK(root.val, peers, spawner, callee, g, reachable, allFuncs) {
-				for _, r := range roots {
-					seen["write:"+typeKey(r.val)] = true
-				}
+				a.markProved(seen, root.val, roots, spawner, g, allFuncs)
 				continue
 			}
-			key := "write:" + typeKey(root.val)
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			if os.Getenv("SAFETYLINT_DEBUG") == "2" {
-				fmt.Fprintf(os.Stderr, "checkGoCallee REPORT at %s root=%s spawner=%s callee=%s writtenInGoro=%v writtenAfter=%v peers=%d\n",
-					a.pass.Fset.Position(g.Pos()), root.describe(), spawner.Name(), callee.Name(), writtenInGoro, writtenAfter,
-					len(sameObjectPeersGo(root.val, roots, spawner, g, allFuncs)))
-			}
-			a.reportAt(reported, g.Pos(), "shared memory %s written without channel transfer and no proven lock/atomic/partition guard (%s)",
-				root.describe(), root.reason)
+			unproven = append(unproven, root)
 		}
 	}
+	// A proof of one name covers the same object checked earlier (the
+	// caller's alloc and the callee parameter). A different object at
+	// this go, even of the same type, stays unproved: src's read does
+	// not make dst's overlapping writers safe.
+	for _, root := range unproven {
+		if seen[objectID(root.val)] {
+			continue
+		}
+		a.markProved(seen, root.val, roots, spawner, g, allFuncs)
+		if os.Getenv("SAFETYLINT_DEBUG") == "2" {
+			fmt.Fprintf(os.Stderr, "checkGoCallee REPORT at %s root=%s spawner=%s callee=%s peers=%d\n",
+				a.pass.Fset.Position(g.Pos()), root.describe(), spawner.Name(), callee.Name(),
+				len(sameObjectPeersGo(root.val, roots, spawner, g, allFuncs)))
+		}
+		a.reportAt(reported, g.Pos(), "shared memory %s written without channel transfer and no proven lock/atomic/partition guard (%s)",
+			root.describe(), root.reason)
+	}
+	// *xs[0]++ and atomic.Pointer.Load do not name the alloc they write.
+	// The root list never sees it, so a proof of the slice header would
+	// not be a proof of the int.
+	if !reportedAt(reported, g.Pos()) && indirectPointerRace(spawner, g, reachable, allFuncs) {
+		a.reportAt(reported, g.Pos(), "shared memory loaded pointer written without channel transfer and no proven lock/atomic/partition guard (indirect)")
+	}
+}
+
+func reportedAt(reported map[string]bool, pos token.Pos) bool {
+	prefix := fmt.Sprintf("%d:", pos)
+	for key := range reported {
+		if len(key) >= len(prefix) && key[:len(prefix)] == prefix {
+			return true
+		}
+	}
+	return false
 }
 
 type sharedRoot struct {
@@ -435,28 +456,22 @@ func (r sharedRoot) describe() string {
 	return r.val.String()
 }
 
-// mainLineProofsOK is the guard cascade landed on main: cancel-unlock,
-// buffer and stack checkout, Once-wrapped single owner, websocket pairs,
-// and spawn-scoped own-field guards.
+// mainLineProofsOK is the two library rules that are not a mutex or a
+// channel edge inside the guard cascade. sync.Once runs its callback
+// once, so a go inside Do starts one goroutine; the fields that
+// goroutine writes must have no other access. A websocket connection's
+// documented contract is one concurrent reader and one concurrent writer.
 func (a *analyzer) mainLineProofsOK(root ssa.Value, peers []sharedRoot, spawner, callee *ssa.Function, g *ssa.Go, reachable, allFuncs map[*ssa.Function]bool) bool {
 	ctor := allocParentOf(root, spawner, g)
 	preShare := a.funcsHappensBeforeGo(spawner, g)
-	// bufferPoolCheckoutOK and objectGuardedOwnRootsAfter are not used here:
-	// they accept bad_lease_after, io.ReadFull races, and ConcurrentSafe
-	// field rebinds. Range and affine partitions run on this branch's
-	// access lists inside the guard cascade instead.
-	switch {
-	case cancelUnlockerOK(root, callee):
+	if singleGoroOwnOK(root, spawner, g, reachable, allFuncs, ctor, preShare) {
 		return true
-	case lockedStackCheckoutOK(root, spawner, g, reachable):
-		return true
-	case singleGoroOwnOK(root, spawner, g, reachable, allFuncs, ctor, preShare):
-		return true
-	case websocketPairOK(peers, spawner, g, reachable):
-		return true
-	default:
-		return false
 	}
+	if websocketPairOK(peers, spawner, g, reachable) {
+		return true
+	}
+	_ = callee
+	return false
 }
 
 func staticCallee(c *ssa.CallCommon) *ssa.Function {
@@ -468,6 +483,33 @@ func staticCallee(c *ssa.CallCommon) *ssa.Function {
 
 func typeKey(v ssa.Value) string {
 	return v.Type().String()
+}
+
+// objectID identifies one memory object. Same-object aliases share
+// stripToObject; a second slice at the same go does not.
+func objectID(v ssa.Value) string {
+	if v == nil {
+		return ""
+	}
+	obj := stripToObject(v)
+	if obj == nil {
+		obj = v
+	}
+	return fmt.Sprintf("%p", obj)
+}
+
+// markProved records root and its same-object peers as proved. Other
+// roots at this go are separate objects and must be proved on their own.
+func (a *analyzer) markProved(seen map[string]bool, root ssa.Value, roots []sharedRoot, spawner *ssa.Function, g *ssa.Go, funcs map[*ssa.Function]bool) {
+	if root == nil {
+		return
+	}
+	seen[objectID(root)] = true
+	for _, p := range sameObjectPeersGo(root, roots, spawner, g, funcs) {
+		if p.val != nil {
+			seen[objectID(p.val)] = true
+		}
+	}
 }
 
 func isChanType(t types.Type) bool {

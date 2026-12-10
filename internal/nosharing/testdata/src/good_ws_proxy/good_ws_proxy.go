@@ -25,6 +25,7 @@ func proxyCopy(dst, src *Conn, errc chan<- error) {
 	}
 }
 
+// Each Conn has one reader and one writer, in opposite directions.
 func Run() {
 	a, b := &Conn{}, &Conn{}
 	errc := make(chan error, 2)

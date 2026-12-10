@@ -6,9 +6,8 @@ import (
 	"padlib"
 )
 
-// Curio index_helpers shape: stride workers call a cross-package (bodyless
-// at analysis time) pad helper whose WritesParams Fact says only the dest
-// slice is written.
+// Each worker owns [w*chunk, (w+1)*chunk). The tiles i*127:(i+1)*127 and
+// i*128:(i+1)*128 are disjoint for those ranges.
 func Run(n int) {
 	unpadded := make([]byte, n*127)
 	padded := make([]byte, n*128)

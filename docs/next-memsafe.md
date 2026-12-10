@@ -1,13 +1,23 @@
-# Next memsafe proofs
+# Open sites, not the next accepts
 
-The annotated Curio snapshot still reports 14 diagnostics after caller-held
-locks, disjoint fields, and one-caller aliases. One of those sites is a real
-data race in Curio (`PeerHTTP.onConnect`, and the same hole in
-`pipetest.PipeNode`) and is fixed in Curio, not by weakening the checker.
-The other sites are proof gaps. None of them should be cleared with a
+A passing check has to be a rule in `docs/facts.md`: the memory model, or
+a documented rule of the standard library. The shapes below are still open
+in the annotated Curio snapshot. They become accepts only when restated as
+one of those rules, with the mutex variable, the constant indexes, or the
+happens-before edge named. A shape that cannot be stated that way stays a
+concern.
+
+One of the original sites is a real data race in Curio (`PeerHTTP.onConnect`,
+and the same hole in `pipetest.PipeNode`) and is fixed in Curio, not by
+weakening the checker. None of these sites should be cleared with a
 Curio-specific special case.
 
 ## Per-field single owner
+
+A field is not racing when every access of that field is in one goroutine
+or happens-before its `go`, the field is unexported or every exported
+entry point is in the set, and the `go` does not run twice. The Curio
+objects below are still open: that closed set has not been shown for them.
 
 `Provider.announceURLs` and `Provider.latest` are read and written only from
 `startPublishing` / `publishHead` / `publishhttp`, which run on the one
@@ -62,9 +72,10 @@ another function. `makeDealProvider` is the same shape for `DealProvider`:
 the constructor stores, then `go checkMinerInfos`, and the spill of the
 pointer is what gets reported.
 
-Stores in the function that created the closure, before the `go`, happen
-before that goroutine, including through one spill of the pointer. Stores
-after the `go`, and stores in some other caller, still count.
+A write that runs before every call reaching the `go` happens before that
+goroutine, including through one spill of the pointer. Stores after the
+`go`, and stores in some other caller that can run concurrently, still
+count. These Curio sites stay open until that is shown for each of them.
 
 ## A copied callback
 
@@ -88,17 +99,45 @@ The merged checker keeps this branch's access lists and adds main's
 (only when at least two goroutines own ranges), cancel-unlock, stack
 checkout, Once-wrapped ownership, and websocket pairs.
 
-These main fixtures still disagree with that cascade, so they are not in
-`TestNosharing` until the proof is one list again:
+These main fixtures are still reported, so they are not in `TestNosharing`:
 
-- `good_frozen_field`, `good_iface_arg`, `good_start_gate` — still reported
-- `bad_cancel_unlock`, `bad_once_goro_handler`, `bad_cancel_relock_write`,
-  `bad_nested_promise`, `bad_escape_reg`, `bad_affine_pad`,
-  `bad_affine_nowait`, `bad_watcher_method` — not yet reported
+- `good_frozen_field`, `good_iface_arg`, `good_start_gate`
 
-`bad_affine_pad`'s parent store before `Wait` and `bad_affine_nowait`'s
-return before `Wait` are real races the WaitGroup proof does not see when
-the write names the spawner's local and the go root is a closure parameter.
+Real races the checker reports: a parent element store, a parent element
+read, or a return of the slice before `Wait` (`bad_affine_pad`,
+`bad_affine_read`, `bad_affine_nowait`), a map field written by one
+goroutine and read by another (`bad_once_goro_handler`), a func field
+written through the pointer `start` returned (`bad_nested_promise`), a
+plain field incremented on an object the spawner returns
+(`bad_escape_reg`), an exported method or function that touches a field
+a returned object's goroutine also uses (`bad_export_method`,
+`bad_export_read`, `bad_export_wrap`, `bad_export_func`,
+`bad_export_val`), and a nested map or a slice stored in a map updated
+from two goroutines (`bad_inner_map`, `bad_inner_comma`, `bad_map_slice`,
+`bad_field_inner`, `bad_range_inner`). A value-receiver method that
+updates a map or slice inside the copied struct is a writer of that
+parameter; the fact is left unpublished so callers stay pessimistic. A
+pointer returned through a chain of wrappers, or stored in a global that
+an exported function returns, is still reachable (`bad_export_twolevel`,
+`bad_export_get`). A write through a pointer loaded from a slice, map,
+struct field, bare cell, or `atomic.Pointer` is a write of the alloc that
+was stored there (`bad_ptr_in_slice`, `bad_ptr_in_field`, `bad_ptr_in_map`,
+`bad_bare_ptr`, `bad_atomic_target`). A second load (`**pp`) and
+`atomic.Value` are the same kind of pointer (`bad_starstar`,
+`bad_atomic_value`). Sending that pointer on a channel
+does not make a later write by the sender safe (`bad_after_send`).
+Calling the spawner twice, or once in a loop, starts two goroutines on
+the object (`bad_start_twice`, `bad_start_loop`). A slice index is
+counted from the reslice's low bound, so overlapping windows are not
+disjoint (`bad_overlap_slice`). A mutex passed by value is a different
+lock from the caller's (`bad_mutex_copy`).
+
+`bad_cancel_unlock` and `bad_cancel_relock_write` hold the mutex across
+the write. `bad_watcher_method` reads `n` only after a receive on a
+channel nothing sends on, so that read does not run. `bad_initshare_write`
+and `bad_iface_arg` write an unexported field from a single goroutine and
+nothing else touches it. Those are not data races; the suite expects no
+diagnostic.
 
 ## Left as they are
 

@@ -13,6 +13,8 @@ type Provider struct {
 	mu           sync.Mutex
 }
 
+// Do runs this callback once, so the go starts once. announceURLs and
+// latest are unexported and written only by publish.
 func (p *Provider) Start(ctx context.Context) { // want Start:"writesParams none"
 	p.startLock.Do(func() {
 		go p.publish(ctx)

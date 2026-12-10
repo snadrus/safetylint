@@ -36,7 +36,9 @@ func (i *indexLocks) lockWith(ctx context.Context, sector int) {
 	slk.refs++
 	i.lk.Unlock()
 
-	go func() { // want `shared memory .* written without channel transfer` `shared memory .* written without channel transfer`
+	// data and refs are written only while i.lk is held, and r and w only
+	// while cond.L is held. Unlock happens-before the next Lock.
+	go func() {
 		<-ctx.Done()
 		i.lk.Lock()
 		slk.unlock()

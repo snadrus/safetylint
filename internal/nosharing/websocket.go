@@ -22,6 +22,19 @@ func websocketPairOK(roots []sharedRoot, spawner *ssa.Function, g ssa.Instructio
 		per[c] = &tally{}
 	}
 	used := false
+	// The spawning goroutine is one goroutine. Its Read and Write calls
+	// are not inside a go statement.
+	for _, c := range conns {
+		r, w := connOpsIn(spawner, c, map[*ssa.Function]bool{})
+		if r {
+			per[c].readers++
+			used = true
+		}
+		if w {
+			per[c].writers++
+			used = true
+		}
+	}
 	for _, gi := range gosIn(spawner) {
 		for _, c := range conns {
 			r, w := connOpsAtGo(gi, c)

@@ -452,10 +452,12 @@ func oneWorkerCluster(writers map[*ssa.Function]bool) bool {
 	return false
 }
 
-// instrBeforeGo reports that instr cannot execute after g within the same
-// loop iteration: same block with a smaller index, or a block that g's
-// block cannot reach without traversing a loop back edge. Writes in that
-// position happen-before the goroutine sees the value.
+// instrBeforeGo reports that instr cannot execute after g has started.
+// Same-block instructions with a smaller index, and blocks that g cannot
+// reach, happen-before g. Loop back edges are not followed into the body
+// (that is the next iteration, and per-iteration locals are a different
+// cell). Loop exits are: a store after the spawning loop can still run
+// while the goroutine writes.
 func instrBeforeGo(instr ssa.Instruction, g *ssa.Go) bool {
 	return instrBeforeInstr(instr, g)
 }
@@ -471,26 +473,53 @@ func instrBeforeInstr(instr, at ssa.Instruction) bool {
 	if ib == ab {
 		return instrIndex(ib, instr) < instrIndex(ab, at)
 	}
-	// Forward-reachability from at avoiding back edges (succ dominates pred).
-	seen := map[*ssa.BasicBlock]bool{ab: true}
-	work := []*ssa.BasicBlock{ab}
+	if blockMayRunAfter(ab, ib) {
+		return false
+	}
+	return true
+}
+
+// blockMayRunAfter reports that target can execute after from. Forward
+// edges count. A back edge (succ dominates pred) is not re-entered; the
+// header's other successors that do not dominate from are loop exits and
+// do count. A post-loop store is therefore after a go inside the loop.
+func blockMayRunAfter(from, target *ssa.BasicBlock) bool {
+	if from == nil || target == nil {
+		return false
+	}
+	seen := map[*ssa.BasicBlock]bool{from: true}
+	var work []*ssa.BasicBlock
+	enqueue := func(pred, s *ssa.BasicBlock) {
+		if s == nil || seen[s] {
+			return
+		}
+		if s.Dominates(pred) {
+			for _, exit := range s.Succs {
+				if exit == nil || seen[exit] || exit.Dominates(from) {
+					continue
+				}
+				seen[exit] = true
+				work = append(work, exit)
+			}
+			return
+		}
+		seen[s] = true
+		work = append(work, s)
+	}
+	for _, s := range from.Succs {
+		enqueue(from, s)
+	}
 	for len(work) > 0 {
 		b := work[len(work)-1]
 		work = work[:len(work)-1]
+		if b == target {
+			return true
+		}
 		for _, s := range b.Succs {
-			if s.Dominates(b) {
-				continue // back edge: next iteration
-			}
-			if s == ib {
-				return false // instr may run after at in this iteration
-			}
-			if !seen[s] {
-				seen[s] = true
-				work = append(work, s)
-			}
+			enqueue(b, s)
 		}
 	}
-	return true
+	return false
 }
 
 // callReachable is same-package Call/Defer closure (not Go / MakeClosure).
