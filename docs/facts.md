@@ -37,7 +37,15 @@ iteration is the same variable.
 
 **`sync.Mutex`.** For one mutex variable, the nth `Unlock` happens before
 the return of the nth later `Lock`. A copy of the mutex is a different
-variable. `TryLock` synchronizes only when it returns true.
+variable. `TryLock` synchronizes only when it returns true. A call holds
+the mutex across the call unless the callee may `Unlock` it. The cancel
+function returned by `context.WithCancel`, `context.WithTimeout`, and
+`context.WithDeadline` (and their `Cause` variants) is not such a callee:
+package `context` documents that function as closing the context's `Done`
+channel, its body is in the standard library, and the standard library
+does not import the caller's package. A `func` value the checker cannot
+trace to those constructors may be a function of this package, which can
+name the mutex, so that call may unlock.
 
 **`sync.RWMutex`.** `Unlock` happens before a later `Lock` or `RLock`
 returns. `RUnlock` happens before a later `Lock` returns. Two `RLock`s do

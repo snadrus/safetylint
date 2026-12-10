@@ -837,6 +837,18 @@ func applyCallHold(held holdSet, c *ssa.CallCommon, isDefer bool, universe holdS
 	}
 
 	callee := c.StaticCallee()
+	if callee == nil && !c.IsInvoke() {
+		// context's cancel function only closes Done. Any other func value
+		// may be a function of this package, which can Unlock a mutex it
+		// names or captures, so no guard is held after the call.
+		if isContextCancelValue(c.Value) {
+			return
+		}
+		for g := range held {
+			delete(held, g)
+		}
+		return
+	}
 	if callee != nil && len(callee.Blocks) > 0 {
 		for g := range held {
 			if calleeMayUnlockCall(c, callee, g) {
@@ -904,12 +916,15 @@ func calleeMayUnlockCall(c *ssa.CallCommon, callee *ssa.Function, g guardKey) bo
 }
 
 // calleeMayUnlockFrame walks one callee frame. seeds are the frame's
-// parameters / free variables that alias the guard's base object; an unknown
-// callee (interface invoke, bodyless import, dynamic func value) can unlock
-// the guard only if handed such an alias — a value loaded through a
-// pointer/interface field is a separate heap object that cannot reach the
-// guard (the analyzer's standing object-separation rule). Unlocks of the
-// same struct-type+field stay pessimistic regardless of base identity.
+// parameters / free variables that alias the guard's base object. An
+// interface invoke or a bodyless import can unlock the guard only if handed
+// such an alias — a value loaded through a pointer/interface field is a
+// separate heap object that cannot reach the guard (the analyzer's standing
+// object-separation rule). A dynamic func value can unlock even without
+// that alias, because a function in this package can name the mutex; the
+// exception is the cancel function returned by context.WithCancel,
+// WithTimeout, and WithDeadline. Unlocks of the same struct-type+field stay
+// pessimistic regardless of base identity.
 func calleeMayUnlockFrame(fn *ssa.Function, g guardKey, seeds map[ssa.Value]bool, visited map[string]bool) bool {
 	if fn == nil {
 		return false
@@ -977,6 +992,14 @@ func calleeMayUnlockFrame(fn *ssa.Function, g guardKey, seeds map[ssa.Value]bool
 			}
 			cal := c.StaticCallee()
 			if cal == nil {
+				// A func value defined in this package can name the mutex
+				// without receiving it. The cancel function returned by
+				// context.WithCancel / WithTimeout / WithDeadline cannot:
+				// its body is in package context, which does not import the
+				// caller, and those constructors do not take the mutex.
+				if isContextCancelValue(c.Value) {
+					continue
+				}
 				return true
 			}
 			if len(cal.Blocks) > 0 {
@@ -1025,6 +1048,60 @@ func calleeMayUnlockFrame(fn *ssa.Function, g guardKey, seeds map[ssa.Value]bool
 // unlockFrameKey identifies a frame by function plus which of its
 // parameters / free variables alias the guard base, so a function revisited
 // with a different alias pattern is re-analyzed.
+// isContextCancelValue reports that v is the cancel function returned by
+// context.WithCancel, WithTimeout, WithDeadline, or their Cause variants.
+// Every phi edge must be one of those values. A function the caller wrote
+// is not.
+func isContextCancelValue(v ssa.Value) bool {
+	return contextCancelValue(v, map[ssa.Value]bool{})
+}
+
+func contextCancelValue(v ssa.Value, seen map[ssa.Value]bool) bool {
+	if v == nil || seen[v] {
+		return false
+	}
+	seen[v] = true
+	switch v := v.(type) {
+	case *ssa.Extract:
+		return v.Index == 1 && isContextCancelConstructor(v.Tuple)
+	case *ssa.ChangeType:
+		return contextCancelValue(v.X, seen)
+	case *ssa.Convert:
+		return contextCancelValue(v.X, seen)
+	case *ssa.MultiConvert:
+		return contextCancelValue(v.X, seen)
+	case *ssa.Phi:
+		if len(v.Edges) == 0 {
+			return false
+		}
+		for _, e := range v.Edges {
+			if !contextCancelValue(e, seen) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func isContextCancelConstructor(v ssa.Value) bool {
+	c, ok := v.(*ssa.Call)
+	if !ok {
+		return false
+	}
+	fn := c.Common().StaticCallee()
+	if fn == nil || calleePkgPath(fn) != "context" {
+		return false
+	}
+	switch fn.Name() {
+	case "WithCancel", "WithCancelCause", "WithDeadline", "WithDeadlineCause", "WithTimeout", "WithTimeoutCause":
+		return true
+	default:
+		return false
+	}
+}
+
 func unlockFrameKey(fn *ssa.Function, seeds map[ssa.Value]bool) string {
 	var mask uint64
 	for i, p := range fn.Params {
