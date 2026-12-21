@@ -6,9 +6,9 @@ import (
 	"time"
 )
 
-type DB struct{ n int }
+type DB struct{ n int } // want DB:"concurrentSafe"
 
-func (d *DB) Query() { _ = d.n }
+func (d *DB) Query() { _ = d.n } // want Query:"writesParams none"
 
 type Task struct {
 	db     *DB

@@ -283,6 +283,12 @@ func (a *analyzer) typeIsConcurrentSafe(tn *types.TypeName, methods []*ssa.Funct
 	}
 	accesses = filterFrozenReads(recv0, accesses, funcs)
 	if len(accesses) == 0 {
+		// The method body itself may not touch a field. A closure it
+		// starts can still write the receiver (Start's goroutine
+		// increments n). That write is not an empty type.
+		if closureWritesReceiver(methods) {
+			return false
+		}
 		return true
 	}
 	if a.allAccessesInherentlySafe(accesses) {
@@ -345,6 +351,81 @@ func spillCellBookkeeping(cell, recv ssa.Value, acc dataAccess) bool {
 		return in.Addr == cell && in.Val == recv
 	case *ssa.UnOp:
 		return in.Op == token.MUL && in.X == cell
+	}
+	return false
+}
+
+// closureWritesReceiver reports a method closure that writes the receiver
+// it captured. The type-level access list is built from the method body,
+// which is only the go statement, so the field write would otherwise
+// look like an empty, safe type.
+func closureWritesReceiver(methods []*ssa.Function) bool {
+	for _, m := range methods {
+		if m == nil || len(m.Params) == 0 {
+			continue
+		}
+		recv := m.Params[0]
+		for _, anon := range m.AnonFuncs {
+			if anon == nil {
+				continue
+			}
+			for i, fv := range anon.FreeVars {
+				if !closureBindsRecv(m, anon, i, recv) {
+					continue
+				}
+				accs := collectDataAccessesDeep(fv, map[*ssa.Function]bool{anon: true}, map[ssa.Value]bool{})
+				for _, acc := range accs {
+					if acc.write {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func closureBindsRecv(method, anon *ssa.Function, idx int, recv ssa.Value) bool {
+	if method == nil || anon == nil {
+		return false
+	}
+	for _, b := range method.Blocks {
+		for _, instr := range b.Instrs {
+			mc, ok := instr.(*ssa.MakeClosure)
+			if !ok {
+				continue
+			}
+			fn, _ := mc.Fn.(*ssa.Function)
+			if fn != anon || idx >= len(mc.Bindings) {
+				continue
+			}
+			bind := mc.Bindings[idx]
+			if bind == recv || stripToObject(bind) == recv {
+				return true
+			}
+			// The receiver is spilled to a local cell, and the closure
+			// captures that cell.
+			if al, ok := stripToObject(bind).(*ssa.Alloc); ok && allocStores(al, recv) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func allocStores(al *ssa.Alloc, val ssa.Value) bool {
+	if al == nil || val == nil {
+		return false
+	}
+	refs := al.Referrers()
+	if refs == nil {
+		return false
+	}
+	for _, ref := range *refs {
+		st, ok := ref.(*ssa.Store)
+		if ok && st.Addr == al && (st.Val == val || stripToObject(st.Val) == val) {
+			return true
+		}
 	}
 	return false
 }

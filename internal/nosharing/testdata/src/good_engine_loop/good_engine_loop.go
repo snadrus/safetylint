@@ -1,8 +1,8 @@
 package good_engine_loop
 
-// Harmony scheduler shape: one event-loop goroutine (spawned exactly once)
-// owns the schedule map; other goroutines feed it through the channel; the
-// constructor fills fields before starting the loop.
+// names is written in New before the call that reaches the go, so that
+// write happens-before the loop. seen is written only by the loop. Emit
+// only sends on the channel.
 type event struct {
 	name string
 	id   int

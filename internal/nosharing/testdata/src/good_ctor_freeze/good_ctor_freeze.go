@@ -2,9 +2,8 @@ package good_ctor_freeze
 
 import "sync"
 
-// Constructor-freeze: New fills the engine's fields, then calls a helper
-// that spawns the loop goroutine. The writes happen-before the call and
-// therefore before the spawn inside it.
+// New writes names and order before the call that reaches the go, so
+// those writes happen-before the loop. done is taken under mu.
 type engine struct {
 	names map[string]int
 	order []string

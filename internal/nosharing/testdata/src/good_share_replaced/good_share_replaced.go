@@ -1,8 +1,7 @@
 package good_share_replaced
 
-// EnableChangeDetection shape: the param is stored into the root, then the
-// field is definitely replaced with a private copy before the goroutine
-// starts — the callee does not retain the caller's object.
+// The param is replaced with a private copy before the go. That store
+// happens-before the goroutine, and the copy's map is written only there.
 type root struct {
 	tree map[string]int
 }

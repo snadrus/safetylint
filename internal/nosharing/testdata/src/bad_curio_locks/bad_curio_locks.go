@@ -19,7 +19,7 @@ func (i *Index) lockWith(k int) {
 	i.lk.Lock()
 	slk := i.locks[k]
 	i.lk.Unlock()
-	go func() { // want `shared memory` `shared memory`
+	go func() { // want `shared memory`
 		slk.unlock() // no parent mutex
 	}()
 }

@@ -13,7 +13,7 @@ type Provider struct {
 	mu           sync.Mutex
 }
 
-func (p *Provider) Start(ctx context.Context) {
+func (p *Provider) Start(ctx context.Context) { // want Start:"writesParams none"
 	p.startLock.Do(func() {
 		go p.publish(ctx) // want `shared memory .* written without channel transfer`
 	})
