@@ -31,18 +31,18 @@ type stdlibShape struct {
 // Key is "pkg.Func" or "(*pkg.Type).Method".
 //
 //	Call                         recv   args
-//	io.ReadFull(r, buf)          —      read, write     // dest []byte
-//	io.ReadAtLeast(r, buf, n)    —      read, write, —
-//	io.Copy(dst, src)            —      write, read     // dst may be File (Safe)
-//	io.CopyBuffer(d, s, buf)     —      write, read, write
-//	io.CopyN(dst, src, n)        —      write, read, —
-//	io.ReadAll(r)                —      read
+//	io.ReadFull(r, buf)          —      write, write     // dest []byte
+//	io.ReadAtLeast(r, buf, n)    —      write, write, —
+//	io.Copy(dst, src)            —      write, write     // dst may be File (Safe)
+//	io.CopyBuffer(d, s, buf)     —      write, write, write
+//	io.CopyN(dst, src, n)        —      write, write, —
+//	io.ReadAll(r)                —      write
 //	io.WriteString(w, s)         —      write, read
 //	(*os.File).Read(p)           Safe   write
 //	(*os.File).ReadAt(p, off)    Safe   write, —
 //	(*os.File).Write(p)          Safe   read
 //	(*os.File).WriteAt(p, off)   Safe   read, —         // treed_build persist
-//	(*os.File).ReadFrom(r)       Safe   read
+//	(*os.File).ReadFrom(r)       Safe   write
 //	(*os.File).WriteTo(w)        Safe   write
 //	(*os.File).Close/Sync/…      Safe   —
 //	copy(dst, src)               —      write, read     // builtin
@@ -54,12 +54,12 @@ type stdlibShape struct {
 // Facts produced elsewhere: WritesParams (recv/paramN written) on
 // module-cache callees; ConcurrentSafe on File/Client/Server/DB/Context.
 var stdlibEffects = map[string]stdlibShape{
-	"io.ReadFull":    {args: []operandEffect{effectRead, effectWrite}},
-	"io.ReadAtLeast": {args: []operandEffect{effectRead, effectWrite, effectNone}},
-	"io.Copy":        {args: []operandEffect{effectWrite, effectRead}},
-	"io.CopyBuffer":  {args: []operandEffect{effectWrite, effectRead, effectWrite}},
-	"io.CopyN":       {args: []operandEffect{effectWrite, effectRead, effectNone}},
-	"io.ReadAll":     {args: []operandEffect{effectRead}},
+	"io.ReadFull":    {args: []operandEffect{effectWrite, effectWrite}},
+	"io.ReadAtLeast": {args: []operandEffect{effectWrite, effectWrite, effectNone}},
+	"io.Copy":        {args: []operandEffect{effectWrite, effectWrite}},
+	"io.CopyBuffer":  {args: []operandEffect{effectWrite, effectWrite, effectWrite}},
+	"io.CopyN":       {args: []operandEffect{effectWrite, effectWrite, effectNone}},
+	"io.ReadAll":     {args: []operandEffect{effectWrite}},
 	"io.WriteString": {args: []operandEffect{effectWrite, effectRead}},
 	"io.NopCloser":   {args: []operandEffect{effectRead}},
 	"io.LimitReader": {args: []operandEffect{effectRead, effectNone}},
@@ -71,7 +71,7 @@ var stdlibEffects = map[string]stdlibShape{
 	"(*os.File).ReadAt":   {recv: effectSafe, args: []operandEffect{effectWrite, effectNone}},
 	"(*os.File).Write":    {recv: effectSafe, args: []operandEffect{effectRead}},
 	"(*os.File).WriteAt":  {recv: effectSafe, args: []operandEffect{effectRead, effectNone}},
-	"(*os.File).ReadFrom": {recv: effectSafe, args: []operandEffect{effectRead}},
+	"(*os.File).ReadFrom": {recv: effectSafe, args: []operandEffect{effectWrite}},
 	"(*os.File).WriteTo":  {recv: effectSafe, args: []operandEffect{effectWrite}},
 	"(*os.File).Close":    {recv: effectSafe},
 	"(*os.File).Sync":     {recv: effectSafe},
@@ -91,11 +91,11 @@ var stdlibEffects = map[string]stdlibShape{
 	"(*bytes.Buffer).Len":         {recv: effectRead},
 	"(*bytes.Reader).Read":        {recv: effectWrite, args: []operandEffect{effectWrite}},
 	"(*bytes.Reader).ReadAt":      {recv: effectRead, args: []operandEffect{effectWrite, effectNone}},
-	"(*bytes.Reader).WriteTo":     {recv: effectRead, args: []operandEffect{effectWrite}},
+	"(*bytes.Reader).WriteTo":     {recv: effectWrite, args: []operandEffect{effectWrite}},
 
 	"(*strings.Reader).Read":    {recv: effectWrite, args: []operandEffect{effectWrite}},
 	"(*strings.Reader).ReadAt":  {recv: effectRead, args: []operandEffect{effectWrite, effectNone}},
-	"(*strings.Reader).WriteTo": {recv: effectRead, args: []operandEffect{effectWrite}},
+	"(*strings.Reader).WriteTo": {recv: effectWrite, args: []operandEffect{effectWrite}},
 
 	"(*bufio.Reader).Read":  {recv: effectWrite, args: []operandEffect{effectWrite}},
 	"(*bufio.Writer).Write": {recv: effectWrite, args: []operandEffect{effectRead}},
@@ -114,9 +114,13 @@ var stdlibEffects = map[string]stdlibShape{
 	"github.com/libp2p/go-buffer-pool.Get": {args: []operandEffect{effectNone}},
 	"github.com/libp2p/go-buffer-pool.Put": {args: []operandEffect{effectRead}},
 
-	// ValueOf boxes its argument and does not write through it. Later
-	// Value.Set calls are methods on the Value, not on this argument.
-	"reflect.ValueOf": {args: []operandEffect{effectRead}},
+	// Preserve the alias through these read-only projections. Unknown
+	// uses of the result (including setters) remain possible writes.
+	"(reflect.Value).Elem":        {recv: effectRead},
+	"(reflect.Value).FieldByName": {recv: effectRead},
+	"(reflect.Value).Field":       {recv: effectRead},
+	"(reflect.Value).Int":         {recv: effectRead},
+	"reflect.ValueOf":             {args: []operandEffect{effectRead}},
 }
 
 // stdlibReadOnly lists bodyless GOROOT helpers that only read map/slice
@@ -307,11 +311,17 @@ func invokeOperandEffect(c *ssa.CallCommon, v ssa.Value) (operandEffect, bool) {
 	}
 	switch name {
 	case "Read", "ReadAt":
-		if argOrRecvIs(c, v) && isReadOnlyPayloadType(v.Type()) {
+		if argOrRecvIs(c, v) && isPayloadType(v.Type()) {
 			return effectWrite, true
 		}
-	case "Write", "WriteAt", "WriteTo", "WriteString":
-		if argOrRecvIs(c, v) && isReadOnlyPayloadType(v.Type()) {
+	case "Write", "WriteAt":
+		// Only the io contracts disallow modifying p. A method name
+		// alone says nothing about a user-defined interface.
+		tn := namedTypeName(c.Value.Type())
+		if tn == nil || tn.Pkg() == nil || tn.Pkg().Path() != "io" || (tn.Name() != "Writer" && tn.Name() != "WriterAt") {
+			return effectUnknown, false
+		}
+		if argOrRecvIs(c, v) && isPayloadType(v.Type()) {
 			return effectRead, true
 		}
 	}

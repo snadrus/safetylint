@@ -646,30 +646,11 @@ func isAtomicAccess(acc dataAccess) bool {
 		c = in.Common()
 	case *ssa.Go:
 		c = in.Common()
-	case *ssa.Store:
-		// Direct store into an atomic.* cell (unusual; methods are typical).
-		return isAtomicValueType(pointeeType(in.Addr.Type()))
-	case *ssa.UnOp:
-		if in.Op == token.MUL {
-			return isAtomicValueType(pointeeType(in.X.Type()))
-		}
-		return false
 	default:
+		// An assignment or a copy of an atomic wrapper is a plain access.
 		return false
 	}
-	if c == nil {
-		return false
-	}
-	cal := c.StaticCallee()
-	if isAtomicCallee(cal) {
-		return true
-	}
-	// Method on atomic.Pointer/Bool/… receiver whose type is sync/atomic.
-	if cal != nil && cal.Signature.Recv() != nil && isAtomicValueType(cal.Signature.Recv().Type()) {
-		return true
-	}
-	recv := recvOfCall(c)
-	return recv != nil && isAtomicValueType(recv.Type())
+	return c != nil && isAtomicCallee(c.StaticCallee())
 }
 
 func pointeeType(t types.Type) types.Type {

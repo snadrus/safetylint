@@ -1,3 +1,4 @@
+// want package:"unverifiedGlobals bad_cancel_mix"
 package bad_cancel_mix
 
 import (

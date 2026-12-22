@@ -15,21 +15,54 @@ func TestSafetyVerdicts(t *testing.T) {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
 	cases := map[string]string{
-		"baseline":   "",
-		"control":    "shared memory",
-		"once":       "write to package global",
-		"oncestart":  "write to package global",
-		"late":       "shared memory",
-		"wrongwg":    "shared memory",
-		"wggo":       "shared memory",
-		"after":      "shared memory",
-		"token":      "shared memory",
-		"selectcase": "channel receive",
-		"selectsend": "channel send",
+		"after":            "shared memory",
+		"atomiccell":       "shared memory",
+		"atomicplain":      "shared memory",
+		"atomicread":       "shared memory",
+		"atomicreadplain":  "shared memory",
+		"atomicwrite":      "shared memory",
+		"atomicwriteplain": "shared memory",
+		"baseline":         "",
+		"buf":              "shared memory",
+		"chanvar":          "shared memory",
+		"closure":          "shared memory",
+		"control":          "shared memory",
+		"copymu":           "shared memory",
+		"generated":        "shared memory",
+		"genunsafe":        "is not verified",
+		"glob":             "write to package global",
+		"httpfield":        "shared memory",
+		"iface":            "shared memory",
+		"interface":        "shared memory",
+		"late":             "shared memory",
+		"mixed":            "shared memory",
+		"mu":               "shared memory",
+		"mutexvar":         "shared memory",
+		"newchan":          "shared memory",
+		"nomu":             "shared memory",
+		"once":             "write to package global",
+		"oncestart":        "write to package global",
+		"ptrfield":         "shared memory",
+		"ptrread":          "shared memory",
+		"ptrwrite":         "shared memory",
+		"reader":           "shared memory",
+		"reflect":          "shared memory",
+		"safely":           "",
+		"selectcase":       "channel receive",
+		"selectsend":       "channel send",
+		"slicealias":       "shared memory",
+		"token":            "shared memory",
+		"wggo":             "shared memory",
+		"wrongwg":          "shared memory",
 	}
 	for name, want := range cases {
 		t.Run(name, func(t *testing.T) {
-			cmd := exec.Command(exe, "./...")
+			pattern := "./..."
+			// Require the importing command alone to fail.
+			if name == "glob" {
+				pattern = "."
+			}
+			cmd := exec.Command(exe, pattern)
 			cmd.Dir = filepath.Join("testdata", name)
 			out, err := cmd.CombinedOutput()
 			if want == "" {

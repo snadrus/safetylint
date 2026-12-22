@@ -1,3 +1,4 @@
+// want package:"unverifiedGlobals bad_mutex_wrapper"
 package bad_mutex_wrapper
 
 import "sync"

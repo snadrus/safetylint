@@ -8,31 +8,47 @@ import (
 	"golang.org/x/tools/go/ssa"
 )
 
-// indirectPointerRace reports a write through a pointer loaded from a
-// slice, map, struct field, or atomic.Pointer that another goroutine also
-// writes. The pointer load is a different SSA value from the alloc, so the
+// indirectPointerRace checks reads and writes through pointers loaded from a
+// slice, map, struct field, interface, or atomic.Pointer. The pointer
+// load is a different SSA value from the alloc, so the
 // root list does not connect them. *xs[0]++ races with x++ when xs holds &x.
 func indirectPointerRace(spawner *ssa.Function, g *ssa.Go, goro, all map[*ssa.Function]bool) bool {
 	if g == nil || len(goro) == 0 {
 		return false
 	}
-	slots := writeThroughSlots(goro, spawner)
+	slots := accessThroughSlots(goro, spawner)
 	if len(slots) == 0 {
 		return false
 	}
-	outside := writeThroughSlots(funcsExcept(all, goro), spawner)
+	outside := accessThroughSlots(funcsExcept(all, goro), spawner)
+	// The same method body can run on both sides. Instantiate its field
+	// accesses at each call before comparing the receivers' pointees.
+	slots = append(slots, fieldCalls(goro, spawner, slots)...)
+	outside = append(outside, fieldCalls(map[*ssa.Function]bool{spawner: true}, spawner, slots)...)
+	fields := map[*ssa.Alloc]bool{}
+	for _, o := range outside {
+		if o.kind != "field" || o.fn != spawner || instrBeforeGo(o.instr, g) || instrAfterJoin(o.instr, spawner, g) {
+			continue
+		}
+		for _, al := range allocsInSlot(o, all) {
+			fields[al] = fields[al] || o.write
+		}
+	}
 	for _, slot := range slots {
 		for _, o := range outside {
-			if !slotsMatch(slot, o) {
+			if (!slot.write && !o.write) || !slotsMatch(slot, o) {
 				continue
 			}
-			if o.fn == spawner && instrBeforeGo(o.instr, g) {
+			if o.fn == spawner && (instrBeforeGo(o.instr, g) || instrAfterJoin(o.instr, spawner, g)) {
 				continue
 			}
 			return true
 		}
 		for _, al := range allocsInSlot(slot, all) {
-			if allocWrittenOutside(al, spawner, g, goro, all) {
+			if write, ok := fields[al]; ok && (write || slot.write) {
+				return true
+			}
+			if allocWrittenOutside(al, spawner, g, goro, all) || (slot.write && readAfterLaunch(al, spawner, g)) {
 				return true
 			}
 		}
@@ -41,6 +57,7 @@ func indirectPointerRace(spawner *ssa.Function, g *ssa.Go, goro, all map[*ssa.Fu
 }
 
 type ptrSlot struct {
+	write bool
 	base  ssa.Value
 	kind  string
 	idx   int64
@@ -50,7 +67,7 @@ type ptrSlot struct {
 	fn    *ssa.Function
 }
 
-func writeThroughSlots(funcs map[*ssa.Function]bool, spawner *ssa.Function) []ptrSlot {
+func accessThroughSlots(funcs map[*ssa.Function]bool, spawner *ssa.Function) []ptrSlot {
 	var out []ptrSlot
 	for fn := range funcs {
 		if fn == nil {
@@ -58,11 +75,19 @@ func writeThroughSlots(funcs map[*ssa.Function]bool, spawner *ssa.Function) []pt
 		}
 		for _, b := range fn.Blocks {
 			for _, instr := range b.Instrs {
-				st, ok := instr.(*ssa.Store)
-				if !ok {
+				var addr ssa.Value
+				switch op := instr.(type) {
+				case *ssa.Store:
+					addr = op.Addr
+				case *ssa.UnOp:
+					if op.Op == token.MUL {
+						addr = op.X
+					}
+				}
+				if addr == nil {
 					continue
 				}
-				slot, ok := writeThroughSlot(st.Addr)
+				slot, ok := accessThroughSlot(addr)
 				if !ok {
 					continue
 				}
@@ -70,7 +95,8 @@ func writeThroughSlots(funcs map[*ssa.Function]bool, spawner *ssa.Function) []pt
 				if slot.base == nil {
 					continue
 				}
-				slot.instr = st
+				slot.instr = instr
+				_, slot.write = instr.(*ssa.Store)
 				slot.fn = fn
 				out = append(out, slot)
 			}
@@ -79,18 +105,21 @@ func writeThroughSlots(funcs map[*ssa.Function]bool, spawner *ssa.Function) []pt
 	return out
 }
 
-func writeThroughSlot(addr ssa.Value) (ptrSlot, bool) {
+func accessThroughSlot(addr ssa.Value) (ptrSlot, bool) {
 	switch v := addr.(type) {
 	case *ssa.TypeAssert:
-		return writeThroughSlot(v.X)
+		if u, ok := v.X.(*ssa.UnOp); ok && u.Op == token.MUL {
+			return ptrSlot{base: collectionBase(u.X), kind: "interface"}, true
+		}
+		return accessThroughSlot(v.X)
 	case *ssa.Extract:
 		if ta, ok := v.Tuple.(*ssa.TypeAssert); ok && v.Index == 0 {
-			return writeThroughSlot(ta.X)
+			return accessThroughSlot(ta.X)
 		}
 	case *ssa.ChangeType:
-		return writeThroughSlot(v.X)
+		return accessThroughSlot(v.X)
 	case *ssa.Convert:
-		return writeThroughSlot(v.X)
+		return accessThroughSlot(v.X)
 	case *ssa.Call:
 		if recv, ok := atomicPtrCall(v, "Load"); ok {
 			return ptrSlot{base: recv, kind: "atomic"}, true
@@ -245,6 +274,12 @@ func allocsInSlot(slot ptrSlot, funcs map[*ssa.Function]bool) []*ssa.Alloc {
 		seen[al] = true
 		out = append(out, al)
 	}
+	if slot.kind == "interface" {
+		for _, v := range valuesStoredIn(slot.base, funcs) {
+			add(peelLoadedPtr(v), slot.kind, 0, false, 0)
+		}
+		return out
+	}
 	if slot.kind == "atomic" {
 		for _, v := range atomicStoredPtrs(slot.base, funcs) {
 			add(v, "atomic", 0, false, 0)
@@ -253,11 +288,11 @@ func allocsInSlot(slot ptrSlot, funcs map[*ssa.Function]bool) []*ssa.Alloc {
 	}
 	if slot.kind == "ptr" {
 		// **pp loads p from pp, then x from p. Follow the pointer chain
-		// a few steps; each stored alloc is the same memory the load writes.
+		// to a fixed point, visiting each value at most once.
 		var frontier []ssa.Value
 		frontier = append(frontier, valuesStoredIn(slot.base, funcs)...)
 		seenVal := map[ssa.Value]bool{}
-		for len(frontier) > 0 && len(seenVal) < 8 {
+		for len(frontier) > 0 {
 			val := frontier[0]
 			frontier = frontier[1:]
 			val = peelLoadedPtr(val)
@@ -332,6 +367,11 @@ func digStoredPtrs(v ssa.Value, funcs map[*ssa.Function]bool, add func(ssa.Value
 		}
 	case *ssa.UnOp:
 		if x.Op == token.MUL {
+			// Whole-struct assignments copy pointer fields. Follow
+			// each source cell, including composite literal temporaries.
+			for _, st := range elementStores(x.X, funcs) {
+				add(st.val, st.kind, st.idx, st.idxOK, st.field)
+			}
 			for _, val := range valuesStoredIn(x.X, funcs) {
 				digStoredPtrs(val, funcs, add, seen)
 			}
@@ -481,4 +521,48 @@ func constInt(v ssa.Value) (int64, bool) {
 		return 0, false
 	}
 	return constant.Int64Val(c.Value)
+}
+
+func readAfterLaunch(al *ssa.Alloc, parent *ssa.Function, g *ssa.Go) bool {
+	for _, ref := range *al.Referrers() {
+		if load, ok := ref.(*ssa.UnOp); ok && load.Op == token.MUL && load.Parent() == parent && !instrBeforeGo(load, g) && !instrAfterJoin(load, parent, g) {
+			return true
+		}
+	}
+	return false
+}
+
+// fieldCalls substitutes actual arguments for pointer field accesses
+// through parameters. Two receivers may contain the same pointer while
+// their mutexes are distinct.
+func fieldCalls(scope map[*ssa.Function]bool, parent *ssa.Function, slots []ptrSlot) []ptrSlot {
+	var out []ptrSlot
+	for _, slot := range slots {
+		param, ok := slot.base.(*ssa.Parameter)
+		if !ok || slot.kind != "field" {
+			continue
+		}
+		fn := param.Parent()
+		for i, p := range fn.Params {
+			if param != p {
+				continue
+			}
+			for caller := range scope {
+				for _, b := range caller.Blocks {
+					for _, instr := range b.Instrs {
+						c := callCommonOf(instr)
+						if c == nil || c.StaticCallee() != fn || i >= len(c.Args) {
+							continue
+						}
+						bound := slot
+						bound.base = canonicalBase(collectionBase(c.Args[i]), parent)
+						bound.fn = caller
+						bound.instr = instr
+						out = append(out, bound)
+					}
+				}
+			}
+		}
+	}
+	return out
 }

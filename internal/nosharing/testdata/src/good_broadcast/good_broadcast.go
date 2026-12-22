@@ -23,7 +23,7 @@ type Registry struct { // want Registry:"concurrentSafe"
 type ErrorHook func(addr string, err error)
 
 // Curio shape: map lookup + value capture under RLock.
-func (r *Registry) Broadcast(taskType string, msg []byte, errFn ErrorHook) { // want Broadcast:"mayShareParams param1:read" Broadcast:"writesParams param1"
+func (r *Registry) Broadcast(taskType string, msg []byte, errFn ErrorHook) { // want Broadcast:"mayShareParams param1:write param2:read" Broadcast:"writesParams param1"
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	for id := range r.byTask[taskType] {
@@ -31,7 +31,8 @@ func (r *Registry) Broadcast(taskType string, msg []byte, errFn ErrorHook) { // 
 		if !ok {
 			continue
 		}
-		go func() {
+		// SendMessage has no contract that forbids mutating msg.
+		go func() { // want `shared memory`
 			if err := p.conn.SendMessage(msg); err != nil && errFn != nil {
 				errFn(p.addr, err)
 			}

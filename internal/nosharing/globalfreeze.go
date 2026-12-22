@@ -17,7 +17,9 @@ import (
 // or curated stdlib spawners, and same-package functions that spawn — not
 // every Fact-less cross-package call.
 func (a *analyzer) checkGlobalFreeze(reported map[string]bool) {
-	if a.pkg == nil || !a.packageSpawns() {
+	// An importer can call a library concurrently even if the library
+	// itself never starts a goroutine.
+	if a.pkg == nil || (a.pkg.Pkg.Name() == "main" && !a.packageSpawns()) {
 		return
 	}
 
@@ -677,4 +679,35 @@ func calleeInPkg(cal *ssa.Function, pkg *ssa.Package) bool {
 		return true
 	}
 	return false
+}
+
+// UnverifiedGlobals propagates an unresolved library write to the
+// command being checked. multichecker discards diagnostics issued while
+// computing dependency facts when the library is not itself a target.
+type UnverifiedGlobals struct{ Package string }
+
+func (*UnverifiedGlobals) AFact()           {}
+func (f *UnverifiedGlobals) String() string { return "unverifiedGlobals " + f.Package }
+
+func (a *analyzer) checkGlobalDependencies(local bool, reported map[string]bool) {
+	if !factsEnabled() || len(a.pass.Files) == 0 {
+		return
+	}
+	var fact UnverifiedGlobals
+	if local {
+		fact.Package = a.pass.Pkg.Path()
+	}
+	for _, dep := range a.pass.Pkg.Imports() {
+		var imported UnverifiedGlobals
+		if !a.pass.ImportPackageFact(dep, &imported) {
+			continue
+		}
+		a.reportAt(reported, a.pass.Files[0].Package, "cannot verify write to package global in dependency %s", imported.Package)
+		if fact.Package == "" {
+			fact = imported
+		}
+	}
+	if fact.Package != "" && a.pass.Pkg.Name() != "main" {
+		a.exportPackageFact(&fact)
+	}
 }

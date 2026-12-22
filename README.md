@@ -105,9 +105,10 @@ Exit status is non-zero if any diagnostic is reported (via `multichecker`).
    - **InitOnly** registration helpers (package-level **map/slice** globals only,
      no spawn, init-only callers) may write those tables; importers must call
      them only from `init` / var initializers (`var _ = Reg(…)`).
-   - `[]byte`/`string` payloads on **interface invokes** and unknown func
-     values are treated as read-only (Broadcast-style fan-out). Ordinary
-     bodyless static APIs stay pessimistic (a `mutate([]byte)` helper is a write).
+   - Calls through interfaces and unknown function values may write
+     `[]byte` arguments. A documented contract such as `io.Writer.Write`
+     can permit sharing the input buffer for reading. A reader may update
+     its own cursor even when it only reads the underlying data.
    - Dynamic `go fn(…)` is allowed when every same-package assignment to `fn`
      is a known local function/closure through **unexported** paths; exported
      setters/params cannot complete the set. Otherwise it is refused.
@@ -128,7 +129,7 @@ Exit status is non-zero if any diagnostic is reported (via `multichecker`).
 
 3. **Globals are init-then-freeze** (`nosharing`)
 
-   In any package that spawns goroutines, package globals may be written only
+   In libraries and packages that spawn goroutines, plain globals may be written only
    where the write **provably happens before any goroutine could be running**:
    - in `init` functions and package `var` initializers,
    - in `main` (for `package main`) before the first *spawn point*,
@@ -235,9 +236,9 @@ safetylint prefers false rejections over missed races:
   Other hidden stdlib spawn+retain APIs remain a limitation until listed.
   Running on a Go toolchain newer than this tool's verified version warns
   that faults via new standard funcs may be possible.
-- Exported functions in library packages may never write plain globals once
-  the package spawns goroutines anywhere: other packages could call them
-  concurrently.
+- Library entry points may be called concurrently by an importer even
+  when the library has no goroutines of its own. Unverified global writes
+  propagate to importers through package facts.
 - Alias analysis is conservative SSA def-use, not a full points-to analysis.
 - Single-producer/single-consumer ring buffers (atomic cursors + wrap,
   e.g. a prefetch reader) are **not** recognized; they stay refused.
@@ -257,3 +258,9 @@ safetylint ./...
     ├─ nounsafe   (inspect AST)
     └─ nosharing  (buildssa → spawn roots → writes / freeze / mutex / Facts)
 ```
+
+Runnable regression programs live under [cmd/safetylint/testdata](cmd/safetylint/testdata).
+Run `go test -count=1 ./cmd/safetylint -run TestSafetyVerdicts` to check
+the CLI verdicts. For a runtime witness, use
+`go run -race ./cmd/safetylint/testdata/mixed`. The race detector reports
+only executions it observes. The fixtures deliberately include data races.

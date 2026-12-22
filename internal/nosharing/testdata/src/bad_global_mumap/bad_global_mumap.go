@@ -1,3 +1,4 @@
+// want package:"unverifiedGlobals bad_global_mumap"
 package bad_global_mumap
 
 import "sync"

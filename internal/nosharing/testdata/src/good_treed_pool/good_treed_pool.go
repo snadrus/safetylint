@@ -18,7 +18,7 @@ func hashChunk(data [][]byte) {
 	}
 }
 
-func Build(r io.Reader, out io.WriterAt, unpadded bool, n int) error { // want Build:"mayShareParams param1:read param2:read" Build:"writesParams param1"
+func Build(r io.Reader, out io.WriterAt, unpadded bool, n int) error { // want Build:"mayShareParams param1:read param2:read"
 	var bufLk sync.Mutex
 	workerBuffers := [][][]byte{
 		{make([]byte, 128), make([]byte, 64)},

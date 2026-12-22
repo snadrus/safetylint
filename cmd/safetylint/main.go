@@ -1,6 +1,5 @@
-// Command safetylint proves a Go program is memory-safe under channel-only
-// sharing discipline: no unsafe/cgo escape hatches, and no cross-goroutine
-// memory sharing except via channels with freeze-after-send for pointers.
+// Command safetylint checks Go code for unsafe operations and unverified
+// concurrent access. A clean run can still miss races.
 package main
 
 import (

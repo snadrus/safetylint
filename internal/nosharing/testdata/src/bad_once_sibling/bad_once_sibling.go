@@ -1,3 +1,4 @@
+// want package:"unverifiedGlobals bad_once_sibling"
 package bad_once_sibling
 
 import "sync"

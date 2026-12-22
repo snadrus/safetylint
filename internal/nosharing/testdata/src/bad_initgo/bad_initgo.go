@@ -1,4 +1,4 @@
-// want package:"hotGlobals g:read"
+// want package:"unverifiedGlobals bad_initgo" package:"hotGlobals g:read"
 package bad_initgo
 
 var g int
