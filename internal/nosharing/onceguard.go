@@ -41,8 +41,8 @@ func (a *analyzer) computeOnceProtects(gl *ssa.Global) bool {
 		return false
 	}
 	// Every access must be inside one Do callback, or dominated by a call
-	// of that same Do. The memory model orders those accesses with each
-	// other. The Once may be a different variable from gl.
+	// of that same Do. Only the callback can write. Do does not serialize
+	// subsequent accesses by two callers. The Once may be a different variable from gl.
 	var common map[string]bool
 	sawData := false
 	for _, acc := range accs {
@@ -51,7 +51,7 @@ func (a *analyzer) computeOnceProtects(gl *ssa.Global) bool {
 		}
 		sawData = true
 		keys := map[string]bool{}
-		for _, recv := range a.oncesCovering(acc.instr) {
+		for _, recv := range a.oncesCovering(acc.instr, acc.write) {
 			if k := onceKey(recv); k != "" {
 				keys[k] = true
 			}
@@ -78,7 +78,7 @@ func (a *analyzer) computeOnceProtects(gl *ssa.Global) bool {
 // oncesCovering returns the Once values whose Do synchronizes instr:
 // the receiver of a Do this function was passed to, or a Do in this
 // function that runs before instr.
-func (a *analyzer) oncesCovering(instr ssa.Instruction) []ssa.Value {
+func (a *analyzer) oncesCovering(instr ssa.Instruction, write bool) []ssa.Value {
 	if instr == nil {
 		return nil
 	}
@@ -95,18 +95,28 @@ func (a *analyzer) oncesCovering(instr ssa.Instruction) []ssa.Value {
 		seen[k] = true
 		out = append(out, v)
 	}
-	for cur := instr.Parent(); cur != nil; cur = cur.Parent() {
-		for _, recv := range a.onceDoReceiversOfBody(cur) {
-			add(recv)
-		}
-		// A function with no free variables is passed as itself, not a
-		// MakeClosure.
-		for _, recv := range a.onceDoReceiversOfFunc(cur) {
-			add(recv)
-		}
-	}
 	fn := instr.Parent()
 	if fn == nil {
+		return nil
+	}
+	// Lexical nesting does not imply synchronous execution. Require a
+	// function literal used exclusively as the callback of this Do.
+	if fn.Parent() != nil {
+		var callback ssa.Value = fn
+		for _, b := range fn.Parent().Blocks {
+			for _, inst := range b.Instrs {
+				if mc, ok := inst.(*ssa.MakeClosure); ok && mc.Fn == fn {
+					callback = mc
+				}
+			}
+		}
+		if refs := callback.Referrers(); refs != nil && len(*refs) == 1 {
+			if call, ok := (*refs)[0].(*ssa.Call); ok && isOnceDoCall(call.Common()) && callUses(call.Common(), callback) {
+				add(recvOfCall(call.Common()))
+			}
+		}
+	}
+	if write {
 		return out
 	}
 	for _, b := range fn.Blocks {
@@ -121,50 +131,6 @@ func (a *analyzer) oncesCovering(instr ssa.Instruction) []ssa.Value {
 	return out
 }
 
-func (a *analyzer) onceDoReceiversOfBody(body *ssa.Function) []ssa.Value {
-	if body == nil || a.pkg == nil {
-		return nil
-	}
-	var out []ssa.Value
-	for _, fn := range a.funcs {
-		if fn == nil {
-			continue
-		}
-		for _, b := range fn.Blocks {
-			for _, instr := range b.Instrs {
-				mc, ok := instr.(*ssa.MakeClosure)
-				if !ok {
-					continue
-				}
-				cf, _ := mc.Fn.(*ssa.Function)
-				if cf != body {
-					continue
-				}
-				// Referrers are not always populated. The Do call is in
-				// the same function as the MakeClosure.
-				for _, b2 := range fn.Blocks {
-					for _, in2 := range b2.Instrs {
-						var c *ssa.CallCommon
-						switch in := in2.(type) {
-						case *ssa.Call:
-							c = in.Common()
-						case *ssa.Defer:
-							c = in.Common()
-						default:
-							continue
-						}
-						if !isOnceDoCall(c) || !callUses(c, mc) {
-							continue
-						}
-						out = append(out, recvOfCall(c))
-					}
-				}
-			}
-		}
-	}
-	return out
-}
-
 // onceKey names an Once so two SSA values of the same global, or the
 // same field of that global, compare equal.
 func onceKey(v ssa.Value) string {
@@ -172,7 +138,10 @@ func onceKey(v ssa.Value) string {
 		return ""
 	}
 	if fa, ok := v.(*ssa.FieldAddr); ok {
-		return onceKey(fa.X) + "#" + itoa(fa.Field)
+		if key := onceKey(fa.X); key != "" {
+			return key + "#" + itoa(fa.Field)
+		}
+		return ""
 	}
 	if u, ok := v.(*ssa.UnOp); ok && u.Op == token.MUL {
 		return onceKey(u.X)
@@ -276,38 +245,6 @@ func (a *analyzer) closurePassedToOnceOn(gl *ssa.Global, body *ssa.Function) boo
 		}
 	}
 	return false
-}
-
-// onceDoReceiversOfFunc reports Do calls that pass body itself as the
-// callback. Globals are not free variables, so the callback is the
-// function value rather than a closure.
-func (a *analyzer) onceDoReceiversOfFunc(body *ssa.Function) []ssa.Value {
-	if body == nil {
-		return nil
-	}
-	var out []ssa.Value
-	for _, fn := range a.funcs {
-		if fn == nil {
-			continue
-		}
-		for _, b := range fn.Blocks {
-			for _, instr := range b.Instrs {
-				var c *ssa.CallCommon
-				switch in := instr.(type) {
-				case *ssa.Call:
-					c = in.Common()
-				case *ssa.Defer:
-					c = in.Common()
-				default:
-					continue
-				}
-				if isOnceDoCall(c) && callUses(c, body) {
-					out = append(out, recvOfCall(c))
-				}
-			}
-		}
-	}
-	return out
 }
 
 func callUses(c *ssa.CallCommon, v ssa.Value) bool {

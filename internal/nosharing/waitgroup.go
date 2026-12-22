@@ -1,6 +1,8 @@
 package nosharing
 
 import (
+	"go/token"
+
 	"golang.org/x/tools/go/ssa"
 )
 
@@ -12,7 +14,7 @@ import (
 // (concurrent read+write is a race even if Wait joins the writer). Read-only
 // fan-out (no worker writers) still allows sibling readers.
 func waitGroupExclusiveOK(root ssa.Value, spawner *ssa.Function, g *ssa.Go, goro map[*ssa.Function]bool) bool {
-	if root == nil || spawner == nil || g == nil {
+	if root == nil || spawner == nil || g == nil || blockInCycle(g.Block()) {
 		return false
 	}
 	wg := waitGroupOfGo(spawner, g)
@@ -173,7 +175,7 @@ func spawnerAccessesBetween(root ssa.Value, fn *ssa.Function, g *ssa.Go, wait ss
 		if acc.instr == nil || acc.instr.Parent() != fn {
 			continue
 		}
-		if dominatesInstr(g, acc.instr) && dominatesInstr(acc.instr, wait) {
+		if !instrBeforeGo(acc.instr, g) && !dominatesInstr(wait, acc.instr) {
 			out = append(out, acc)
 		}
 	}
@@ -287,22 +289,139 @@ func closureFreeVarsBoundTo(spawner, closure *ssa.Function, cell ssa.Value) []*s
 	return out
 }
 
+// Accept a closed local group. An Add/Wait pair alone says nothing
+// about which goroutine decrements the counter, or when.
 func waitGroupOfGo(fn *ssa.Function, g *ssa.Go) ssa.Value {
-	var wg ssa.Value
-	for _, b := range fn.Blocks {
-		for _, instr := range b.Instrs {
-			call, ok := instr.(*ssa.Call)
-			if !ok || !isWaitGroupMethod(call.Common(), "Add") {
-				continue
-			}
-			recv := stripToObject(recvOfCall(call.Common()))
-			if recv == nil || !dominatesInstr(instr, g) {
-				continue
-			}
-			wg = recv
+	mc, ok := g.Common().Value.(*ssa.MakeClosure)
+	if !ok {
+		return nil
+	}
+	for _, v := range mc.Bindings {
+		wg, ok := v.(*ssa.Alloc)
+		if ok && wg.Parent() == fn && isNamedSyncType(wg.Type(), "WaitGroup") && joinedWorkers(wg, g) {
+			return wg
 		}
 	}
-	return wg
+	return nil
+}
+
+func joinedWorkers(wg *ssa.Alloc, target *ssa.Go) bool {
+	var add, wait *ssa.Call
+	var workers []*ssa.Go
+	for _, use := range *wg.Referrers() {
+		switch u := use.(type) {
+		case *ssa.Call:
+			switch {
+			case isWaitGroupMethod(u.Common(), "Add") && add == nil:
+				add = u
+			case isWaitGroupMethod(u.Common(), "Wait") && wait == nil:
+				wait = u
+			default:
+				return false
+			}
+		case *ssa.MakeClosure:
+			refs := u.Referrers()
+			if refs == nil || len(*refs) != 1 {
+				return false
+			}
+			worker, ok := (*refs)[0].(*ssa.Go)
+			if !ok || worker.Common().Value != u || !deferredDone(u, wg) {
+				return false
+			}
+			workers = append(workers, worker)
+		default:
+			return false
+		}
+	}
+	if add == nil || wait == nil || blockInCycle(wait.Block()) {
+		return false
+	}
+	count, ok := constInt(add.Common().Args[1])
+	if !ok || count <= 0 {
+		return false
+	}
+	var launches int64
+	found := false
+	for _, worker := range workers {
+		if !dominatesInstr(add, worker) || dominatesInstr(wait, worker) {
+			return false
+		}
+		// Add(1) per launch, or one Add(N) for a counted loop.
+		if blockInCycle(worker.Block()) && worker.Block() != add.Block() {
+			if len(workers) != 1 || blockInCycle(add.Block()) || !fixedLaunchCount(worker, count) {
+				return false
+			}
+			launches = count
+		} else {
+			launches++
+		}
+		found = found || worker == target
+	}
+	return found && launches == count
+}
+
+// Recognize only a single-block body with the sole back edge to
+// for i := 0; i < count; i++. A nested loop could launch count twice.
+func fixedLaunchCount(worker *ssa.Go, count int64) bool {
+	body := worker.Block()
+	if len(body.Preds) != 1 || len(body.Succs) != 1 || body.Succs[0] != body.Preds[0] {
+		return false
+	}
+	head := body.Preds[0]
+	if len(head.Preds) != 2 || len(head.Succs) != 2 || head.Succs[0] != body {
+		return false
+	}
+	branch, ok := head.Instrs[len(head.Instrs)-1].(*ssa.If)
+	if !ok {
+		return false
+	}
+	cmp, ok := branch.Cond.(*ssa.BinOp)
+	if !ok || cmp.Op != token.LSS {
+		return false
+	}
+	n, ok := constInt(cmp.Y)
+	if !ok || n != count {
+		return false
+	}
+	index, ok := cmp.X.(*ssa.Phi)
+	if !ok || index.Block() != head {
+		return false
+	}
+	for i, pred := range head.Preds {
+		if pred == body {
+			if x, ok := isAddConst(index.Edges[i], 1); !ok || x != index {
+				return false
+			}
+		} else if zero, ok := constInt(index.Edges[i]); !ok || zero != 0 || blockInCycle(pred) {
+			return false
+		}
+	}
+	return true
+}
+
+// Register Done before any other defer so it executes last. The group
+// must have no other use in the worker, including by nested closures.
+func deferredDone(mc *ssa.MakeClosure, wg ssa.Value) bool {
+	fn := mc.Fn.(*ssa.Function)
+	for i, bind := range mc.Bindings {
+		if bind != wg {
+			continue
+		}
+		refs := fn.FreeVars[i].Referrers()
+		if refs == nil || len(*refs) != 1 {
+			return false
+		}
+		d, ok := (*refs)[0].(*ssa.Defer)
+		if !ok || d.Block() != fn.Blocks[0] || !isWaitGroupMethod(d.Common(), "Done") {
+			return false
+		}
+		for _, inst := range d.Block().Instrs {
+			if _, ok := inst.(*ssa.Defer); ok {
+				return inst == d
+			}
+		}
+	}
+	return false
 }
 
 func findWaitAfter(fn *ssa.Function, g *ssa.Go, wg ssa.Value) ssa.Instruction {
