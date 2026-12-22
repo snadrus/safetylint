@@ -1,3 +1,4 @@
+// want package:"unverifiedGlobals bad_once_unsync"
 package bad_once_unsync
 
 import "sync"

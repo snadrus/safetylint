@@ -1,3 +1,4 @@
+// want package:"unverifiedGlobals bad_global_nestedmu"
 package bad_global_nestedmu
 
 import "sync"

@@ -1,3 +1,4 @@
+// want package:"unverifiedGlobals bad_global"
 package bad_global
 
 var shared int

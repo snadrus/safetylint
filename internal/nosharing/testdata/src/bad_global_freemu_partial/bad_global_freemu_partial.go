@@ -1,3 +1,4 @@
+// want package:"unverifiedGlobals bad_global_freemu_partial"
 package bad_global_freemu_partial
 
 import "sync"

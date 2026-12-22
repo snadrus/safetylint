@@ -18,7 +18,6 @@ package nosharing
 
 import (
 	"fmt"
-	"go/ast"
 	"go/build"
 	"go/token"
 	"go/types"
@@ -35,10 +34,9 @@ import (
 
 const Doc = `refuse memory shared between goroutines except via frozen channels
 
-The nosharing analyzer proves the absence of data races from the Go memory
-model and the sync library. A passing check is one of those rules, not a
-pattern that merely looks exclusive. docs/facts.md names each rule and the
-checks that are not rules.
+The nosharing analyzer checks sharing against rules derived from the Go
+memory model and the sync library. A clean run can still miss races.
+See docs/facts.md for the intended proof obligations.
 
   - Memory shared with a goroutine via capture, argument, or global must be
     provably read-only, be a sync object (WaitGroup, Once, Mutex, RWMutex),
@@ -58,7 +56,7 @@ checks that are not rules.
   - Values may transfer between goroutines through channels. If a sent value
     contains pointers, those pointees are frozen after send: no further writes
     through the sender's or receiver's view of that memory are allowed.
-  - In packages that spawn goroutines, package globals are frozen once
+  - In libraries and packages that spawn goroutines, globals are frozen once
     concurrency may have begun: writes are allowed only in init functions,
     in main before the first spawn point (go, dynamic/interface call,
     Fact-bearing or curated stdlib spawner), in unexported helpers
@@ -88,6 +86,7 @@ var Analyzer = &analysis.Analyzer{
 		new(MaySpawn),
 		new(InitOnly),
 		new(HotGlobals),
+		new(UnverifiedGlobals),
 		new(WritesParams),
 		new(ConcurrentSafe),
 	},
@@ -193,7 +192,6 @@ type analyzer struct {
 	onceOK              map[*ssa.Global]bool
 	localConcurrentSafe map[*types.TypeName]bool
 	annotatedSafe       map[*types.TypeName]bool // //safetylint:concurrentsafe declarations
-	generated           map[string]bool          // filenames with a Code generated marker
 }
 
 func (a *analyzer) run() {
@@ -248,7 +246,9 @@ func (a *analyzer) run() {
 	a.checkShareFactCalls(reported)
 	a.checkAsyncCallbackShares(reported)
 	a.checkInitOnlyCalls(reported)
+	before := len(reported)
 	a.checkGlobalFreeze(reported)
+	a.checkGlobalDependencies(len(reported) > before, reported)
 	a.checkHotGlobalAccesses(reported)
 }
 
@@ -283,31 +283,7 @@ func (a *analyzer) reportAt(reported map[string]bool, pos token.Pos, format stri
 		return
 	}
 	reported[key] = true
-	if a.posInGeneratedFile(pos) {
-		// Generated code (protobuf lazy rawDesc init, gRPC service tables)
-		// synchronizes through protoimpl internals the analyzer cannot see;
-		// diagnostics there are noise the author cannot act on. Analysis
-		// still runs for cross-file effects.
-		return
-	}
 	a.pass.Reportf(pos, "%s", msg)
-}
-
-// posInGeneratedFile reports whether pos falls in a file carrying the
-// standard "Code generated ... DO NOT EDIT." marker.
-func (a *analyzer) posInGeneratedFile(pos token.Pos) bool {
-	if a.pass == nil || !pos.IsValid() {
-		return false
-	}
-	if a.generated == nil {
-		a.generated = map[string]bool{}
-		for _, f := range a.pass.Files {
-			if ast.IsGenerated(f) {
-				a.generated[a.pass.Fset.Position(f.Pos()).Filename] = true
-			}
-		}
-	}
-	return a.generated[a.pass.Fset.Position(pos).Filename]
 }
 
 func (a *analyzer) checkGo(g *ssa.Go, spawner *ssa.Function, globals map[*ssa.Global]bool, reported map[string]bool) {
@@ -337,12 +313,12 @@ func (a *analyzer) checkGoCallee(g *ssa.Go, spawner, callee *ssa.Function, globa
 	var unproven []sharedRoot
 
 	for _, root := range roots {
-		if isChanType(root.val.Type()) {
-			continue
-		}
-		if isWhitelistedSync(root.val) || isSyncMutex(root.val) || isSyncRWMutex(root.val) || a.isConcurrentSafeValue(root.val) {
-			// WaitGroup/Once/Mutex/RWMutex objects are pure synchronization.
-			// context.Context and *http.Server are stdlib-safe to share.
+		if isChanType(root.val.Type()) || isWhitelistedSync(root.val) || isSyncMutex(root.val) || isSyncRWMutex(root.val) || a.isConcurrentSafeValue(root.val) {
+			// A type's method contract cannot protect ordinary stores to
+			// the variable itself or its exported fields.
+			if directSharedStore(root.val, spawner, g, reachable) {
+				a.reportAt(reported, g.Pos(), "shared memory %s: direct mutation of a shared synchronization object or handle is not verified", root.describe())
+			}
 			continue
 		}
 		if isGlobalObject(root.val) {
@@ -382,13 +358,8 @@ func (a *analyzer) checkGoCallee(g *ssa.Go, spawner, callee *ssa.Function, globa
 		}
 
 		if writtenInGoro || writtenAfter {
-			// Atomics-only first on this root alone (denylist Filter): peer
-			// unions must not demand a mutex for pure atomic.Pointer cells.
-			accs := appendConflictingEscapes(root.val, collectDataAccessesDeep(root.val, allFuncs, map[ssa.Value]bool{}), allFuncs, reachable)
-			if atomicsOnlyAccesses(accs) {
-				a.markProved(seen, root.val, roots, spawner, g, allFuncs)
-				continue
-			}
+			// Check atomic accesses together with the object's aliases.
+			// A free variable can be atomic-only while its binding is not.
 			// Same-object peers only (not same-type): unrelated *T locals must
 			// not poison the lock proof. Pre-go construction stores in the
 			// spawner are before the share and are ignored.
@@ -422,6 +393,16 @@ func (a *analyzer) checkGoCallee(g *ssa.Go, spawner, callee *ssa.Function, globa
 		}
 		a.reportAt(reported, g.Pos(), "shared memory %s written without channel transfer and no proven lock/atomic/partition guard (%s)",
 			root.describe(), root.reason)
+	}
+	// Only add a fallback diagnostic if the guard checks above did
+	// not already explain why the launch is unverified.
+	if !reportedAt(reported, g.Pos()) {
+		for _, root := range roots {
+			if uncheckedCapture(root.val, spawner, g, reachable) {
+				a.reportAt(reported, g.Pos(), "shared memory %s: cannot prove safety of accesses through a captured alias", root.describe())
+				break
+			}
+		}
 	}
 	// *xs[0]++ and atomic.Pointer.Load do not name the alloc they write.
 	// The root list never sees it, so a proof of the slice header would
@@ -519,4 +500,29 @@ func isChanType(t types.Type) bool {
 	}
 	_, ok := t.(*types.Chan)
 	return ok
+}
+
+// directSharedStore excludes initialization before the launch. Passing a
+// value by copy to go is distinct from capturing its address.
+func directSharedStore(root ssa.Value, parent *ssa.Function, g *ssa.Go, worker map[*ssa.Function]bool) bool {
+	scope := map[*ssa.Function]bool{parent: true}
+	for fn := range worker {
+		scope[fn] = true
+	}
+	for v := range deriveOwnAddrs(root, scope) {
+		refs := v.Referrers()
+		if refs == nil {
+			continue
+		}
+		for _, ref := range *refs {
+			st, ok := ref.(*ssa.Store)
+			if !ok || st.Addr != v || !scope[st.Parent()] || (isChanType(root.Type()) && v != root) {
+				continue
+			}
+			if st.Parent() != parent || (!instrBeforeGo(st, g) && !instrAfterJoin(st, parent, g)) {
+				return true
+			}
+		}
+	}
+	return false
 }

@@ -645,6 +645,8 @@ func deriveAddrs(root ssa.Value, funcs map[*ssa.Function]bool) map[ssa.Value]boo
 
 func derivesFrom(instr ssa.Instruction, set map[ssa.Value]bool) bool {
 	switch in := instr.(type) {
+	case *ssa.Call:
+		return reflectedAlias(in, set)
 	case *ssa.FieldAddr:
 		// A value parameter is copied into a local before its fields are
 		// used. Map, slice, and pointer fields of that copy are the same
@@ -752,6 +754,8 @@ func referenceType(t types.Type) bool {
 
 func derivesFromOwn(instr ssa.Instruction, set map[ssa.Value]bool) bool {
 	switch in := instr.(type) {
+	case *ssa.Call:
+		return reflectedAlias(in, set)
 	case *ssa.FieldAddr:
 		return set[in.X]
 	case *ssa.IndexAddr:
@@ -941,16 +945,10 @@ func writeViaCallVisiting(pass *analysis.Pass, c *ssa.CallCommon, v ssa.Value, p
 		return eff == effectWrite
 	}
 
-	// Interface method call: the iface value itself is not mutated; []byte /
-	// string payloads are treated as read-only unless a concrete body says
-	// otherwise (Broadcast-style fan-out of immutable messages).
-	if c.IsInvoke() {
-		if c.Value == v {
-			return false
-		}
-		if argOrRecvIs(c, v) && isReadOnlyPayloadType(v.Type()) {
-			return false
-		}
+	// The interface word is copied. A []byte argument, however,
+	// can be modified by the implementation.
+	if c.IsInvoke() && c.Value == v {
+		return false
 	}
 
 	// A pointer-free value or Field/Extract/non-indirect load is a copy;
@@ -1012,22 +1010,13 @@ func writeViaCallVisiting(pass *analysis.Pass, c *ssa.CallCommon, v ssa.Value, p
 	if isConcurrentSafeValuePass(pass, v) {
 		return false
 	}
-	// Func values / unknown callees: keep []byte/string as read-only payloads
-	// (Broadcast ErrorHook-style callbacks). Bodyless static APIs above stay
-	// pessimistic so mutate([]byte) is still a write.
-	if argOrRecvIs(c, v) && isReadOnlyPayloadType(v.Type()) {
-		return false
-	}
 	if pessimistic && argOrRecvIs(c, v) {
 		return true
 	}
 	return false
 }
 
-// isReadOnlyPayloadType reports []byte / string (and aliases) that are
-// shared as immutable message payloads. *[]byte is not included — the
-// header cell itself may be reassigned.
-func isReadOnlyPayloadType(t types.Type) bool {
+func isPayloadType(t types.Type) bool {
 	if t == nil {
 		return false
 	}
@@ -1236,4 +1225,21 @@ func isRWMutexMethod(fn *ssa.Function) bool {
 
 func isMutexMethod(fn *ssa.Function) bool {
 	return isSyncMutexMethod(fn) || isRWMutexMethod(fn)
+}
+
+// ValueOf itself only reads. The resulting Value and its addressable
+// projections can still be used to mutate the original object.
+func reflectedAlias(call *ssa.Call, set map[ssa.Value]bool) bool {
+	c := call.Common()
+	if len(c.Args) == 0 || !set[c.Args[0]] {
+		return false
+	}
+	switch stdlibShapeKey(c.StaticCallee()) {
+	case "reflect.ValueOf", "(reflect.Value).Elem", "(reflect.Value).Addr",
+		"(reflect.Value).Field", "(reflect.Value).FieldByName", "(reflect.Value).FieldByIndex",
+		"(reflect.Value).Index", "(reflect.Value).Slice", "(reflect.Value).Slice3",
+		"(reflect.Value).Interface", "(reflect.Value).Bytes":
+		return true
+	}
+	return false
 }

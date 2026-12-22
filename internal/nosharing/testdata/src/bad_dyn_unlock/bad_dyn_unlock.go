@@ -1,3 +1,4 @@
+// want package:"unverifiedGlobals bad_dyn_unlock"
 package bad_dyn_unlock
 
 import "sync"

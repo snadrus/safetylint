@@ -91,7 +91,6 @@ func run(pass *analysis.Pass) (any, error) {
 	for _, f := range userFiles {
 		filename := pass.Fset.Position(f.Pos()).Filename
 		cgoSource := fileContainsImportC(filename)
-		generated := ast.IsGenerated(f)
 		checkDirectives(pass, f)
 		for _, imp := range f.Imports {
 			path, err := strconv.Unquote(imp.Path.Value)
@@ -103,11 +102,6 @@ func run(pass *analysis.Pass) (any, error) {
 				// cgo rewrites import "C" files to also pull in unsafe; the
 				// package-level cgo diagnostic already covers that.
 				if cgoSource {
-					continue
-				}
-				// Generated code (protobuf) imports unsafe through
-				// protoimpl; the author cannot act on it.
-				if generated {
 					continue
 				}
 				reportf(pass, imp.Pos(), `import "unsafe" is not verified. Check its safety and the adapter's safety yourself`)
@@ -153,7 +147,10 @@ func isCgoGenerated(filename string) bool {
 		return true
 	case strings.Contains(base, ".cgo1."), strings.Contains(base, ".cgo2."):
 		return true
-	case strings.Contains(filename, string(filepath.Separator)+"go-build"+string(filepath.Separator)):
+		// Go can supply cgo helper sources as cache objects. GOCACHE
+	// need not be named go-build, and a user .go file may live in
+	// a directory with that name.
+	case len(base) == 66 && strings.HasSuffix(base, "-d"):
 		return true
 	}
 	return false

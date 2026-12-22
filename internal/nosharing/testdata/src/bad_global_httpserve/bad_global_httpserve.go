@@ -1,3 +1,4 @@
+// want package:"unverifiedGlobals bad_global_httpserve"
 package bad_global_httpserve
 
 import "net/http"

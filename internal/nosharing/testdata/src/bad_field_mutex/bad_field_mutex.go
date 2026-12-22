@@ -1,3 +1,4 @@
+// want package:"unverifiedGlobals bad_field_mutex"
 package bad_field_mutex
 
 import "sync"
