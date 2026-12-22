@@ -133,12 +133,8 @@ func callerPreSpawn(anchor, via ssa.Instruction, spawner *ssa.Function) bool {
 	return found
 }
 
-// instrAfterJoin reports that instr runs after a wg.Wait() paired with g
-// (Add dominating the go; the Wait not preceding the go). Post-Wait code
-// only runs once the counter drains; if the goroutine never calls Done,
-// the Wait blocks and the access never executes — either way it cannot
-// race with g. The go need not dominate the Wait (range-loop spawns may
-// run zero times — then there is nothing to race with).
+// A Wait can exclude accesses only for a matched group of workers
+// whose final deferred action decrements this group's counter.
 func instrAfterJoin(instr ssa.Instruction, spawner *ssa.Function, g *ssa.Go) bool {
 	wg := waitGroupOfGo(spawner, g)
 	if wg == nil {

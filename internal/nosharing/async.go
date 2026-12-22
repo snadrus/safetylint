@@ -10,6 +10,8 @@ import (
 // closure does not escape the caller's mutex hold. Values are 0-based indices
 // into CallCommon.Args (receiver is Args[0] for methods).
 var asyncCallbacks = map[string]map[string][]int{
+	"sync":    {"Go": {1}}, // (*WaitGroup).Go(f)
+	"context": {"AfterFunc": {1}},
 	"time": {
 		// AfterFunc(d, f) runs f on a timer goroutine (Args[1]).
 		"AfterFunc": {1},

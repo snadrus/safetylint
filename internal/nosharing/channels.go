@@ -14,38 +14,54 @@ func (a *analyzer) checkChannelFreeze(fn *ssa.Function, reported map[string]bool
 		for _, instr := range b.Instrs {
 			switch in := instr.(type) {
 			case *ssa.Send:
-				a.checkSendFreeze(fn, in, reported)
+				a.checkSendFreeze(fn, in, in.X, in.Pos(), reported)
+			case *ssa.Select:
+				// The tuple starts with the selected index and recvOK.
+				// Only receive cases contribute subsequent result slots.
+				slot := 2
+				for _, state := range in.States {
+					if state.Send != nil {
+						a.checkSendFreeze(fn, in, state.Send, state.Pos, reported)
+						continue
+					}
+					for _, ref := range *in.Referrers() {
+						if ex, ok := ref.(*ssa.Extract); ok && ex.Index == slot {
+							a.checkRecvFreeze(ex, state.Pos, reported)
+						}
+					}
+					slot++
+				}
 			case *ssa.UnOp:
 				if in.Op == token.ARROW {
-					a.checkRecvFreeze(fn, in, reported)
+					a.checkRecvFreeze(in, in.Pos(), reported)
 				}
 			}
 		}
 	}
 }
 
-func (a *analyzer) checkSendFreeze(fn *ssa.Function, send *ssa.Send, reported map[string]bool) {
-	if !mayContainPointers(send.X.Type()) {
+func (a *analyzer) checkSendFreeze(fn *ssa.Function, send ssa.Instruction, value ssa.Value, pos token.Pos, reported map[string]bool) {
+	if !mayContainPointers(value.Type()) {
 		return
 	}
-	root := send.X
+	root := value
 	check := root
 	if alloc := underlyingAlloc(root); alloc != nil {
 		check = alloc
 	}
 	if freezeViolated(check, fn, send, a.funcs) {
-		a.reportAt(reported, send.Pos(), "channel send of pointer-carrying value: memory is frozen after send but a write was found")
+		a.reportAt(reported, pos, "channel send of pointer-carrying value: memory is frozen after send but a write was found")
 		return
 	}
-	for _, p := range sentPointees(send.X) {
+	for _, p := range sentPointees(value) {
 		if freezeViolated(p, fn, send, a.funcs) || isWrittenIn(p, otherFuncs(fn, a.funcs), true) || writeAfterSendInFn(p, fn, send) {
-			a.reportAt(reported, send.Pos(), "channel send of pointer-carrying value: memory is frozen after send but a write was found")
+			a.reportAt(reported, pos, "channel send of pointer-carrying value: memory is frozen after send but a write was found")
 			return
 		}
 	}
 }
 
-func writeAfterSendInFn(p ssa.Value, fn *ssa.Function, send *ssa.Send) bool {
+func writeAfterSendInFn(p ssa.Value, fn *ssa.Function, send ssa.Instruction) bool {
 	if p == nil || fn == nil || send == nil {
 		return false
 	}
@@ -136,7 +152,7 @@ func sentPointees(v ssa.Value) []ssa.Value {
 	return out
 }
 
-func (a *analyzer) checkRecvFreeze(fn *ssa.Function, recv *ssa.UnOp, reported map[string]bool) {
+func (a *analyzer) checkRecvFreeze(recv ssa.Value, pos token.Pos, reported map[string]bool) {
 	if !mayContainPointers(recv.Type()) {
 		return
 	}
@@ -147,11 +163,11 @@ func (a *analyzer) checkRecvFreeze(fn *ssa.Function, recv *ssa.UnOp, reported ma
 		}
 	}
 	if isWrittenIn(recv, all, true) {
-		a.reportAt(reported, recv.Pos(), "channel receive of pointer-carrying value: memory is frozen after send but receiver writes through it")
+		a.reportAt(reported, pos, "channel receive of pointer-carrying value: memory is frozen after send but receiver writes through it")
 		return
 	}
 	if alloc := recvStoredAlloc(recv); alloc != nil && recvPointeeWritten(alloc, recv, all) {
-		a.reportAt(reported, recv.Pos(), "channel receive of pointer-carrying value: memory is frozen after send but receiver writes through it")
+		a.reportAt(reported, pos, "channel receive of pointer-carrying value: memory is frozen after send but receiver writes through it")
 	}
 }
 
@@ -252,7 +268,7 @@ func recvStoredAlloc(recv ssa.Value) *ssa.Alloc {
 
 // freezeViolated reports whether check's memory is written after the send,
 // either later in fn or in any other function.
-func freezeViolated(check ssa.Value, fn *ssa.Function, send *ssa.Send, funcs []*ssa.Function) bool {
+func freezeViolated(check ssa.Value, fn *ssa.Function, send ssa.Instruction, funcs []*ssa.Function) bool {
 	other := map[*ssa.Function]bool{}
 	for _, f := range funcs {
 		if f != nil && f != fn {

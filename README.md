@@ -1,10 +1,9 @@
 # safetylint
 
-What if Golang were magically Rust-like memory-safe with no code changes?
-You're welcome. 
-
-A Go linter that **proves a program is memory-safe** under a
-strict sharing discipline. Add it to your CI. 
+An experimental Go analyzer for a strict sharing discipline.
+**A clean run is not a memory-safety certificate.** The rules below
+describe the intended guarantee. The implementation can still miss races,
+including through aliases, dependencies, and unmodeled callbacks.
 
 Go without `unsafe` / cgo is memory-safe when single-threaded, but not when
 goroutines share mutable memory. safetylint refuses the escape hatches and
@@ -43,10 +42,7 @@ Exit status is non-zero if any diagnostic is reported (via `multichecker`).
 
 `//nolint:safetylint // reason` on the diagnostic line (or the line immediately above) suppresses that finding. Use `//nolint:nosharing` or `//nolint:nounsafe` to target one analyzer. Bare `//nolint` with no names does not suppress safetylint.
 
-## What it proves
-
-When safetylint accepts a package, the following hold (soundness: when in
-doubt, it **rejects**):
+## Intended checks
 
 1. **No language escape hatches** (`nounsafe`)
    - no `import "unsafe"`
@@ -119,8 +115,8 @@ doubt, it **rejects**):
      read-only during the fan-out) with `Wait` before the parent uses them;
      a writing worker may not share the cell with a sibling reader/writer.
    - **`sync.Once`**: a global is exempt from freeze only when **every**
-     non-Once access is Once-synchronized (inside `Do` or dominated by `Do`
-     on that object). `singleflight.Group` is treated as a sync object.
+     write is inside the callback and reads are inside it or dominated by
+     `Do` on the same object. `singleflight.Group` is treated as a sync object.
    - Deferred non-mutex calls do not drop freemu holds (e.g. `defer` close
      while a package mutex is held).
    - `mu.TryLock()` / `TryRLock()` only count as an acquire on CFG paths where
@@ -169,7 +165,8 @@ doubt, it **rejects**):
    packages are not Fact-analyzed (treated as unknown: no assumed retention;
    curated Serve/Listen APIs remain freeze spawn points).
 
-   Curated async stdlib APIs (`time.AfterFunc`, `http.HandleFunc` / `Handle`,
+   Curated async stdlib APIs (`time.AfterFunc`, `context.AfterFunc`,
+   `sync.WaitGroup.Go`, `http.HandleFunc` / `Handle`,
    `os/signal.NotifyFunc`) treat callback closures as share events on their
    captures.
 

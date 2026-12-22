@@ -27,45 +27,105 @@ func leaseExclusiveOKAt(root ssa.Value, accesses []dataAccess, funcs map[*ssa.Fu
 	return fieldTokenLeaseOK(root, accesses, funcs, spawner)
 }
 
-func channelTokenLeaseOK(root ssa.Value, accesses []dataAccess, funcs map[*ssa.Function]bool) bool {
-	// Worker writes IndexAddr of root using an index that is a channel recv
-	// of a basic integer, and the same function (or a nested defer) sends
-	// that index back. Use after send-back is refused.
-	saw := false
+// A channel orders a slot only if the index exists exactly once.
+// Track the local channel cell through closure bindings. Reject escapes,
+// close, duplicate seeds, repeated returns and access after return.
+func channelTokenLeaseOK(_ ssa.Value, accesses []dataAccess, _ map[*ssa.Function]bool) bool {
+	var cell *ssa.Alloc
+	var returns map[ssa.Value]*ssa.Send
 	for _, acc := range accesses {
 		if isSliceHeaderLoad(acc) {
 			continue
-		}
-		if isChanType(acc.addr.Type()) {
-			continue
-		}
-		if !acc.write {
-			// Reads of a leased slot are exclusive too if they use the token.
-			if _, ok := indexAddrOf(acc); !ok {
-				return false
-			}
 		}
 		ia, ok := indexAddrOf(acc)
 		if !ok {
 			return false
 		}
-		idx := ia.Index
-		if !isTokenIndex(idx) {
+		ch := recvCell(ia.Index)
+		if ch == nil || (cell != nil && ch != cell) {
 			return false
 		}
-		fn := acc.instr.Parent()
-		if fn == nil {
+		if cell == nil {
+			cell = ch
+			returns = tokenReturns(cell)
+		}
+		send := returns[ia.Index]
+		if send == nil || send.Parent() != acc.instr.Parent() || !dominatesInstr(acc.instr, send) {
 			return false
 		}
-		if !sendsIndexBack(fn, idx) && !tokenReturnedAnywhere(idx, funcs) {
-			return false
-		}
-		if writeAfterSendBack(fn, acc.instr, idx) {
-			return false
-		}
-		saw = true
 	}
-	return saw
+	return cell != nil
+}
+
+func recvCell(idx ssa.Value) *ssa.Alloc {
+	recv, ok := idx.(*ssa.UnOp)
+	if !ok || recv.Op != token.ARROW {
+		return nil
+	}
+	load, ok := recv.X.(*ssa.UnOp)
+	if !ok || load.Op != token.MUL {
+		return nil
+	}
+	cell, _ := resolveCapture(load.X).(*ssa.Alloc)
+	return cell
+}
+
+func tokenReturns(cell *ssa.Alloc) map[ssa.Value]*ssa.Send {
+	seeds := map[int64]bool{}
+	returns := map[ssa.Value]*ssa.Send{}
+	var init *ssa.Store
+	cells := []ssa.Value{cell}
+	for len(cells) > 0 {
+		v := cells[0]
+		cells = cells[1:]
+		for _, ref := range *v.Referrers() {
+			switch use := ref.(type) {
+			case *ssa.Store:
+				mk, ok := use.Val.(*ssa.MakeChan)
+				if init != nil || use.Addr != cell || !ok || len(*mk.Referrers()) != 1 || blockInCycle(use.Block()) {
+					return nil
+				}
+				init = use
+			case *ssa.MakeClosure:
+				fn := use.Fn.(*ssa.Function)
+				for i, bind := range use.Bindings {
+					if bind == v {
+						cells = append(cells, fn.FreeVars[i])
+					}
+				}
+			case *ssa.UnOp:
+				if use.Op != token.MUL {
+					return nil
+				}
+				for _, r := range *use.Referrers() {
+					if recvChanOf(r) == use {
+						continue
+					}
+					send, ok := r.(*ssa.Send)
+					if !ok || send.Chan != use || blockInCycle(send.Block()) {
+						return nil
+					}
+					if n, ok := constInt(send.X); ok {
+						if seeds[n] || send.Parent() != cell.Parent() {
+							return nil
+						}
+						seeds[n] = true
+					} else {
+						if recvCell(send.X) != cell || returns[send.X] != nil {
+							return nil
+						}
+						returns[send.X] = send
+					}
+				}
+			default:
+				return nil
+			}
+		}
+	}
+	if init == nil || len(seeds) == 0 {
+		return nil
+	}
+	return returns
 }
 
 func indexAddrOf(acc dataAccess) (*ssa.IndexAddr, bool) {
@@ -129,172 +189,6 @@ func peelIndexAddr(v ssa.Value) (*ssa.IndexAddr, bool) {
 		}
 	}
 	return found, found != nil
-}
-
-func isChanRecv(v ssa.Value) bool {
-	u, ok := v.(*ssa.UnOp)
-	return ok && u.Op == token.ARROW
-}
-
-func isExtractOfChanRecv(v ssa.Value) bool {
-	ex, ok := v.(*ssa.Extract)
-	if !ok {
-		return false
-	}
-	return isChanRecv(ex.Tuple)
-}
-
-// isTokenIndex reports a channel-received integer, including a FreeVar
-// bound to that receive (parent `idx := <-ch` captured by the worker).
-func isTokenIndex(v ssa.Value) bool {
-	seen := map[ssa.Value]bool{}
-	for i := 0; i < 8 && v != nil && !seen[v]; i++ {
-		seen[v] = true
-		if isChanRecv(v) || isExtractOfChanRecv(v) {
-			return true
-		}
-		if stored := storedChanRecv(v); stored != nil {
-			v = stored
-			continue
-		}
-		if u, ok := v.(*ssa.UnOp); ok && u.Op == token.MUL {
-			v = u.X
-			continue
-		}
-		next := resolveCapture(v)
-		if next == nil || next == v {
-			break
-		}
-		v = next
-	}
-	return false
-}
-
-// storedChanRecv reports the channel receive stored into a local int cell
-// (`idx := <-ch` lowered as `t = new int; *t = <-ch`).
-func storedChanRecv(v ssa.Value) ssa.Value {
-	if v == nil {
-		return nil
-	}
-	if u, ok := v.(*ssa.UnOp); ok && u.Op == token.MUL {
-		v = u.X
-	}
-	cell := stripToObject(v)
-	if fv, ok := cell.(*ssa.FreeVar); ok {
-		cell = resolveCapture(fv)
-	}
-	al, ok := cell.(*ssa.Alloc)
-	if !ok {
-		return nil
-	}
-	refs := al.Referrers()
-	if refs == nil {
-		return nil
-	}
-	for _, ref := range *refs {
-		st, ok := ref.(*ssa.Store)
-		if !ok || stripToObject(st.Addr) != al {
-			continue
-		}
-		if isChanRecv(st.Val) || isExtractOfChanRecv(st.Val) {
-			return st.Val
-		}
-	}
-	return nil
-}
-
-func sendsIndexBack(fn *ssa.Function, idx ssa.Value) bool {
-	if fn == nil {
-		return false
-	}
-	found := false
-	var walk func(*ssa.Function)
-	walk = func(f *ssa.Function) {
-		if f == nil || found {
-			return
-		}
-		for _, b := range f.Blocks {
-			for _, instr := range b.Instrs {
-				s, ok := instr.(*ssa.Send)
-				if !ok {
-					continue
-				}
-				if tokenValueMatches(s.X, idx) {
-					found = true
-					return
-				}
-			}
-		}
-		for _, anon := range f.AnonFuncs {
-			walk(anon)
-		}
-	}
-	walk(fn)
-	return found
-}
-
-func writeAfterSendBack(fn *ssa.Function, write ssa.Instruction, idx ssa.Value) bool {
-	if fn == nil || write == nil {
-		return false
-	}
-	for _, b := range fn.Blocks {
-		for _, instr := range b.Instrs {
-			s, ok := instr.(*ssa.Send)
-			if !ok {
-				continue
-			}
-			if !tokenValueMatches(s.X, idx) {
-				continue
-			}
-			if dominatesInstr(s, write) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func tokenReturnedAnywhere(idx ssa.Value, funcs map[*ssa.Function]bool) bool {
-	for fn := range funcs {
-		if sendsIndexBack(fn, idx) {
-			return true
-		}
-	}
-	return false
-}
-
-func tokenValueMatches(v, idx ssa.Value) bool {
-	if v == nil || idx == nil {
-		return false
-	}
-	if v == idx || stripToObject(v) == stripToObject(idx) {
-		return true
-	}
-	a, b := tokenCell(v), tokenCell(idx)
-	return a != nil && b != nil && a == b
-}
-
-// tokenCell peels loads and closure FreeVars down to the stack cell that
-// holds a channel-received index (`new int` / captured *int).
-func tokenCell(v ssa.Value) ssa.Value {
-	seen := map[ssa.Value]bool{}
-	for i := 0; i < 8 && v != nil && !seen[v]; i++ {
-		seen[v] = true
-		if u, ok := v.(*ssa.UnOp); ok && u.Op == token.MUL {
-			v = u.X
-			continue
-		}
-		if fv, ok := v.(*ssa.FreeVar); ok {
-			next := resolveCapture(fv)
-			if next == nil || next == v {
-				return v
-			}
-			v = next
-			continue
-		}
-		return stripToObject(v)
-	}
-	return stripToObject(v)
 }
 
 // fieldTokenLeaseOK accepts a struct whose fields are either channels,

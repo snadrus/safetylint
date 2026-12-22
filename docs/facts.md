@@ -64,19 +64,20 @@ that `Wait` is ordered with the goroutine's access before `Done`. A
 **`sync.Once`.** The return of the function passed to `Do` happens before
 any later `Do` returns. `Do` runs that function once, so a `go` inside it
 starts once. `Once` does not join that goroutine, and it does not order
-the goroutine's later writes with anyone else. It does order every access
-of a variable when each of those accesses is inside that `Do`'s callback
-or after a call to that same `Do` that dominates the access. The `Once`
+the goroutine's later writes with anyone else. Only the callback may write the published data.
+Readers may also access it after that same `Do` returns. Two callers
+returning from `Do` have no ordering with respect to each other. The `Once`
 may be a different variable from the one it orders. An access that skips
 `Do` is not ordered.
 
 **Channels.** A send happens before the corresponding receive completes.
 The close of a channel happens before a receive that observes the close.
 Those edges order the operations the checker can see. They do not make a
-later write by the sender race-free. An index received from a channel,
+later write by the sender race-free. A unique index received from a channel,
 used to address one element, and sent back on that channel is ordered by
 those two edges: the next receive of that index cannot complete until the
-send. A use of the index after the send-back is not ordered.
+send. Duplicate initial indexes, extra sends, and closed channels invalidate
+this argument. A use after the send-back is not ordered.
 A receive does not delete the code after it unless no instruction in the
 package sends on or closes that channel. Accesses dominated by that
 receive then do not run. A send the scan can miss is not this rule.
