@@ -116,7 +116,7 @@ with a method call on the old pointer. A type this checker derived, or a
 writer per connection. The goroutine that calls `ReadMessage` or
 `WriteMessage` counts, including the function that starts the other
 goroutine. A second reader or a second writer is a race. A local `Conn`
-with those two methods is held to the same contract.
+with similarly named methods must prove its own synchronization.
 
 ## Not rules, so not accepts
 

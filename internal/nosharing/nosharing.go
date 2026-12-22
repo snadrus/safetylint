@@ -181,6 +181,7 @@ func packageInModuleCache(pass *analysis.Pass) bool {
 }
 
 type analyzer struct {
+	aliases             *aliasIndex
 	pass                *analysis.Pass
 	pkg                 *ssa.Package
 	funcs               []*ssa.Function
@@ -409,6 +410,11 @@ func (a *analyzer) checkGoCallee(g *ssa.Go, spawner, callee *ssa.Function, globa
 	// not be a proof of the int.
 	if !reportedAt(reported, g.Pos()) && indirectPointerRace(spawner, g, reachable, allFuncs) {
 		a.reportAt(reported, g.Pos(), "shared memory loaded pointer written without channel transfer and no proven lock/atomic/partition guard (indirect)")
+	}
+	if !reportedAt(reported, g.Pos()) {
+		if x, y, ok := a.aliasConflict(g, reachable); ok {
+			a.reportAt(reported, g.Pos(), "shared memory: cannot rule out conflicting accesses through aliases at %s and %s", a.pass.Fset.Position(x.instr.Pos()), a.pass.Fset.Position(y.instr.Pos()))
+		}
 	}
 }
 

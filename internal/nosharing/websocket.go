@@ -10,7 +10,7 @@ import (
 // websocketPairOK reports the documented one-reader one-writer contract:
 // each conn has at most one reader goroutine and at most one writer
 // goroutine. Two writers on the same conn fail. Applies to
-// gorilla/websocket.Conn and local types named Conn with ReadMessage+WriteMessage.
+// the documented github.com/gorilla/websocket.Conn type only.
 func websocketPairOK(roots []sharedRoot, spawner *ssa.Function, g ssa.Instruction, goro map[*ssa.Function]bool) bool {
 	conns := connRoots(roots)
 	if len(conns) < 1 || spawner == nil {
@@ -150,26 +150,8 @@ func isWSConnType(t types.Type) bool {
 	if obj == nil || obj.Name() != "Conn" {
 		return false
 	}
-	if pkg := obj.Pkg(); pkg != nil && strings.Contains(pkg.Path(), "websocket") {
-		return true
-	}
-	return namedHasMethods(n, "ReadMessage", "WriteMessage")
-}
-
-func namedHasMethods(n *types.Named, names ...string) bool {
-	if n == nil {
-		return false
-	}
-	have := map[string]bool{}
-	for i := 0; i < n.NumMethods(); i++ {
-		have[n.Method(i).Name()] = true
-	}
-	for _, name := range names {
-		if !have[name] {
-			return false
-		}
-	}
-	return true
+	// A lookalike may mutate shared state in both methods.
+	return obj.Pkg() != nil && obj.Pkg().Path() == "github.com/gorilla/websocket"
 }
 
 func connOpsIn(fn *ssa.Function, conn ssa.Value, visiting map[*ssa.Function]bool) (reads, writes bool) {
