@@ -264,3 +264,28 @@ Run `go test -count=1 ./cmd/safetylint -run TestSafetyVerdicts` to check
 the CLI verdicts. For a runtime witness, use
 `go run -race ./cmd/safetylint/testdata/mixed`. The race detector reports
 only executions it observes. The fixtures deliberately include data races.
+
+### Alias regression tests
+
+`go test -count=1 ./cmd/safetylint -run '^TestAlias'` checks 3,456 racy
+programs and 253 safe controls with the native CLI. The matrix combines
+12 ways to name the same storage on each side, three read/write pairings,
+parent/worker or sibling goroutines, and four access forms. The test
+requires a sharing diagnostic for each racy package. It does not depend
+on scheduling or run the race detector in CI.
+
+To inspect individual programs, supply a new directory for the generated
+module and run a case with Go's race detector.
+
+```bash
+dir="$(mktemp -d)/matrix"
+go test -count=1 ./cmd/safetylint -run '^TestAliasMatrix$' -args -matrix-dir="$dir"
+(cd "$dir" && GOWORK=off go run -race ./field_parent_map_atomic_rw)
+```
+
+The additional SSA check looks for potentially conflicting accesses through
+aliases, including pointers loaded from containers or returned by helpers.
+It can refuse a program when it cannot distinguish separate locations.
+Absence of a conflict in this check does not establish that two addresses
+are disjoint. Dynamic calls, indirect effects across packages, and more
+complex alias chains remain areas for further testing.

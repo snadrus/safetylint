@@ -1,4 +1,4 @@
-package good_ws_proxy
+package bad_ws_proxy
 
 type Conn struct{ n int }
 
@@ -25,10 +25,10 @@ func proxyCopy(dst, src *Conn, errc chan<- error) {
 	}
 }
 
-// Each Conn has one reader and one writer, in opposite directions.
+// Both local methods increment n. Their names provide no synchronization.
 func Run() {
 	a, b := &Conn{}, &Conn{}
 	errc := make(chan error, 2)
-	go proxyCopy(a, b, errc)
-	go proxyCopy(b, a, errc)
+	go proxyCopy(a, b, errc) // want `shared memory`
+	go proxyCopy(b, a, errc) // want `shared memory`
 }

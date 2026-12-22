@@ -194,7 +194,7 @@ func TestNosharing(t *testing.T) {
 		"good_bufpool",
 		"good_range_part",
 		"bad_range_part",
-		"good_ws_proxy",
+		"bad_ws_proxy",
 		"bad_ws_twowriter",
 		"good_promise",
 		"good_wg_readonly",

@@ -8,7 +8,7 @@ type box struct {
 
 func New(name string) *box { // want New:"mayShareParams param0:read"
 	b := &box{}
-	go func() {
+	go func() { // want `cannot rule out conflicting accesses through aliases`
 		go func() { // want `shared memory .* written without channel transfer`
 			_ = b.name
 		}()
